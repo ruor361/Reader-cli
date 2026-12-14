@@ -3,12 +3,14 @@ use std::time::{Duration, Instant};
 use ratatui::layout::Rect;
 
 use crate::book::{BookDocument, ContentMetrics, SearchResult, TextPosition};
-use crate::config::ReaderConfig;
+use crate::config::{AgentTypography, ReaderConfig};
 use crate::discreet::{AgentDensity, AgentLayout, AgentSession, ReadDirection};
-use crate::pagination::{page_for_position, paginate_with_options, Page};
+use crate::pagination::{page_for_position, paginate_document, resolved_content_width, Page};
+use crate::reading_data::{ReadingScreen, ScreenTurn};
 use crate::storage::{Bookmark, Progress};
 
 const NOTICE_DURATION: Duration = Duration::from_millis(2800);
+const AUTO_READ_COUNTDOWN_TURNS: u8 = 3;
 
 #[derive(Debug)]
 pub(crate) struct ReaderState {
@@ -28,6 +30,8 @@ pub(crate) struct ReaderState {
     pub config: ReaderConfig,
     pub hidden: bool,
     pub agent: AgentSession,
+    auto_read_at: Option<Instant>,
+    auto_read_countdowns_left: u8,
 }
 
 #[derive(Debug, Default)]
@@ -86,6 +90,7 @@ pub(crate) struct Notification {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotificationKind {
     Info,
+    AutoReadInterval,
     Success,
     Error,
 }
@@ -96,6 +101,9 @@ pub(crate) enum ReaderAction {
     Exit,
     NextScreen,
     PreviousScreen,
+    ToggleAutoRead,
+    AdjustAutoReadSeconds(i16),
+    AdvanceAutoRead,
     JumpStart,
     JumpEnd,
     OpenPercent,
@@ -128,6 +136,7 @@ pub(crate) enum ReaderAction {
     CompleteCommand,
     ToggleDensity,
     SetAgentLines(Option<u16>),
+    SetAgentTypography(AgentTypography),
     CycleTheme,
     #[allow(dead_code)]
     SetReadingTheme(crate::ui::ReadingTheme),
@@ -136,6 +145,7 @@ pub(crate) enum ReaderAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReaderEffect {
     SaveProgress(Progress),
+    ScreenTurned(ScreenTurn),
     SaveConfig,
     AddBookmark {
         label: String,
@@ -160,7 +170,7 @@ impl ReaderState {
     ) -> Self {
         let metrics = document.content_metrics();
         let position = metrics.clamp(saved.position);
-        let pages = paginate_for_config(&document, viewport, &config);
+        let pages = paginate_for_config(&document, viewport, &config, position);
         let current_page = page_for_position(&pages, position);
         let mut state = Self {
             document,
@@ -179,6 +189,8 @@ impl ReaderState {
             config,
             hidden: false,
             agent: AgentSession::default(),
+            auto_read_at: None,
+            auto_read_countdowns_left: 0,
         };
         state.reflow_agent();
         if state.config.discreet_mode {
@@ -211,9 +223,7 @@ impl ReaderState {
             let view = &self.agent.view;
             return (
                 view.top + 1,
-                (view.top + self.agent_body_height())
-                    .min(view.lines.len())
-                    .max(1),
+                (view.top + view.visible(self.agent_body_height()).len()).max(1),
                 view.lines.len().max(1),
             );
         }
@@ -245,7 +255,84 @@ impl ReaderState {
         self.viewport = Rect::new(0, 0, width, height);
         if !self.hidden {
             self.repaginate();
+            self.reset_auto_read_timer();
         }
+    }
+
+    pub fn auto_reading(&self) -> bool {
+        self.auto_read_at.is_some()
+    }
+
+    pub fn auto_read_action(&self, now: Instant) -> Option<ReaderAction> {
+        (self.auto_read_at.is_some_and(|deadline| now >= deadline)
+            && self.reading_screen_visible()
+            && (!self.config.discreet_mode || self.agent_body_height() > 0))
+            .then_some(ReaderAction::AdvanceAutoRead)
+    }
+
+    pub fn auto_read_countdown(&self, now: Instant) -> Option<u64> {
+        let deadline = self.auto_read_at?;
+        if self.auto_read_countdowns_left == 0 || !self.reading_screen_visible() {
+            return None;
+        }
+        let has_next_screen = if self.config.discreet_mode {
+            let view = &self.agent.view;
+            view.top + view.visible(self.agent_body_height()).len() < view.lines.len()
+        } else {
+            self.current_page + 1 < self.pages.len()
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        has_next_screen.then_some(seconds.max(1))
+    }
+
+    pub fn reading_screen_visible(&self) -> bool {
+        !self.hidden
+            && matches!(self.overlay, Overlay::None)
+            && self.agent.command.is_none()
+            && !self.agent.help
+            && self.viewport.width > 0
+            && self.viewport.height > 0
+    }
+
+    pub fn reading_screen(&self) -> Option<ReadingScreen> {
+        if self.config.discreet_mode {
+            if self.viewport.height < 6 {
+                return None;
+            }
+            let view = &self.agent.view;
+            let lines = view.visible(self.agent_body_height());
+            let new_lines = lines.get(view.context_rows..)?;
+            let first = new_lines.first()?;
+            let last = new_lines.last()?;
+            Some(ReadingScreen::from_lines(
+                first.position(),
+                TextPosition::new(last.section, last.line.end_char),
+                true,
+                new_lines.iter().map(|line| line.line.text.as_str()),
+            ))
+        } else {
+            let page = self.pages.get(self.current_page)?;
+            Some(ReadingScreen::from_lines(
+                page.source_start,
+                page.source_end,
+                false,
+                page.lines
+                    .iter()
+                    .skip(page.overlap_lines)
+                    .map(String::as_str),
+            ))
+        }
+    }
+
+    fn reset_auto_read_timer(&mut self) {
+        if self.auto_reading() {
+            self.auto_read_at = Some(self.new_auto_read_deadline());
+        }
+    }
+
+    fn new_auto_read_deadline(&self) -> Instant {
+        Instant::now() + Duration::from_secs(u64::from(self.config.auto_read_seconds()))
     }
 
     pub fn expire_notification(&mut self, now: Instant) {
@@ -269,6 +356,12 @@ impl ReaderState {
     pub fn update(&mut self, action: ReaderAction) -> Vec<ReaderEffect> {
         if self.hidden && !matches!(action, ReaderAction::Exit | ReaderAction::ToggleHidden) {
             return Vec::new();
+        }
+        if !matches!(
+            action,
+            ReaderAction::None | ReaderAction::AdjustAutoReadSeconds(_)
+        ) {
+            self.reset_auto_read_timer();
         }
         if self.config.discreet_mode {
             if self.agent.command.is_some()
@@ -330,9 +423,62 @@ impl ReaderState {
                     Vec::new()
                 }
             }
+            ReaderAction::SetAgentTypography(typography) => {
+                self.config.agent_typography = typography;
+                self.reflow_agent();
+                self.agent.receipt = Some("Read layout updated");
+                vec![ReaderEffect::SaveConfig]
+            }
             ReaderAction::Exit => vec![ReaderEffect::Exit],
-            ReaderAction::NextScreen => self.move_screen(1),
-            ReaderAction::PreviousScreen => self.move_screen(-1),
+            ReaderAction::NextScreen => self.move_screen(ScreenTurn::ManualForward),
+            ReaderAction::PreviousScreen => self.move_screen(ScreenTurn::ManualBackward),
+            ReaderAction::ToggleAutoRead => {
+                let enabled = !self.auto_reading();
+                self.auto_read_at = enabled.then(|| self.new_auto_read_deadline());
+                self.auto_read_countdowns_left = if enabled {
+                    AUTO_READ_COUNTDOWN_TURNS
+                } else {
+                    0
+                };
+                if !self.config.discreet_mode {
+                    let message = if enabled {
+                        format!(
+                            "Auto reading on ({} s per screen)",
+                            self.config.auto_read_seconds()
+                        )
+                    } else {
+                        "Auto reading paused".to_string()
+                    };
+                    self.notify(message, NotificationKind::Info);
+                }
+                Vec::new()
+            }
+            ReaderAction::AdjustAutoReadSeconds(delta) => {
+                let changed = self.config.adjust_auto_read_seconds(delta);
+                self.notify(
+                    format!("Interval {}s", self.config.auto_read_seconds()),
+                    NotificationKind::AutoReadInterval,
+                );
+                if changed {
+                    self.reset_auto_read_timer();
+                    vec![ReaderEffect::SaveConfig]
+                } else {
+                    Vec::new()
+                }
+            }
+            ReaderAction::AdvanceAutoRead => {
+                let effects = self.move_screen(ScreenTurn::AutomaticForward);
+                if effects.is_empty() {
+                    self.auto_read_at = None;
+                    if !self.config.discreet_mode {
+                        self.notify("Auto reading finished", NotificationKind::Info);
+                    }
+                } else {
+                    self.auto_read_countdowns_left =
+                        self.auto_read_countdowns_left.saturating_sub(1);
+                }
+                effects
+            }
             ReaderAction::JumpStart => match &mut self.overlay {
                 Overlay::Bookmarks(navigator) => {
                     navigator.selection = 0;
@@ -481,18 +627,20 @@ impl ReaderState {
                 vec![ReaderEffect::SaveConfig]
             }
             ReaderAction::AdjustTextWidth(delta) => {
-                let default_width = if self.config.discreet_mode {
-                    72
+                let available = if self.config.discreet_mode {
+                    self.agent_layout()
+                        .available_reading_width(self.agent.density, &self.config)
                 } else {
-                    self.viewport.width
+                    resolved_content_width(self.viewport.width, Some(u16::MAX)) as u16
                 };
-                let current = self.config.text_width.unwrap_or(default_width);
-                let max_width = self.viewport.width.max(20);
-                let new_width = if delta < 0 {
-                    current.saturating_sub(delta.unsigned_abs()).max(20)
-                } else {
-                    current.saturating_add(delta.unsigned_abs()).min(max_width)
-                };
+                let current = self
+                    .config
+                    .text_width
+                    .unwrap_or(crate::pagination::DEFAULT_COMFORT_WIDTH as u16)
+                    .min(available);
+                let new_width = current
+                    .saturating_add_signed(delta)
+                    .clamp(20, available.max(20));
                 self.config.text_width = Some(new_width);
                 self.repaginate();
                 self.notify(format!("Text width: {new_width}"), NotificationKind::Info);
@@ -584,26 +732,47 @@ impl ReaderState {
         visible_contents(&self.document, navigator)
     }
 
-    fn move_screen(&mut self, delta: isize) -> Vec<ReaderEffect> {
-        if self.config.discreet_mode {
+    fn move_screen(&mut self, turn: ScreenTurn) -> Vec<ReaderEffect> {
+        let delta = if turn == ScreenTurn::ManualBackward {
+            -1
+        } else {
+            1
+        };
+        let mut effects = if self.config.discreet_mode {
             let height = self.agent_body_height();
-            let overlap = usize::from(self.config.page_overlap && height >= 4);
-            return self.scroll_agent(
-                delta * height.saturating_sub(overlap).max(1) as isize,
-                delta > 0 && overlap > 0,
-            );
+            let view = &self.agent.view;
+            let overlap = self.config.page_overlap && height >= 4;
+            if delta > 0 {
+                let visible = view.visible(height).len();
+                let next = view.top + visible;
+                let repeat = overlap
+                    && visible > 1
+                    && view.lines.get(next).is_some_and(|line| {
+                        line.line.gap_before + 2 <= height
+                            && line.section == view.lines[next - 1].section
+                    });
+                self.scroll_agent(visible.saturating_sub(usize::from(repeat)) as isize, repeat)
+            } else {
+                let previous = view.previous_screen_start(height);
+                self.scroll_agent(-((view.top - previous) as isize), false)
+            }
+        } else {
+            if !matches!(self.overlay, Overlay::None) {
+                return Vec::new();
+            }
+            let old = self.current_page;
+            let last = self.pages.len().saturating_sub(1) as isize;
+            let next = (old as isize + delta).clamp(0, last) as usize;
+            if next == old {
+                return Vec::new();
+            }
+            self.set_page(next);
+            vec![ReaderEffect::SaveProgress(self.current_progress())]
+        };
+        if !effects.is_empty() {
+            effects.push(ReaderEffect::ScreenTurned(turn));
         }
-        if !matches!(self.overlay, Overlay::None) {
-            return Vec::new();
-        }
-        let old = self.current_page;
-        let last = self.pages.len().saturating_sub(1) as isize;
-        let next = (old as isize + delta).clamp(0, last) as usize;
-        if next == old {
-            return Vec::new();
-        }
-        self.set_page(next);
-        vec![ReaderEffect::SaveProgress(self.current_progress())]
+        effects
     }
 
     fn jump_boundary(&mut self, end: bool) -> Vec<ReaderEffect> {
@@ -652,18 +821,15 @@ impl ReaderState {
     }
 
     fn repaginate(&mut self) {
-        self.pages = paginate_for_config(&self.document, self.viewport, &self.config);
+        self.pages =
+            paginate_for_config(&self.document, self.viewport, &self.config, self.position);
         self.current_page = page_for_position(&self.pages, self.position);
         self.reflow_agent();
     }
 
     fn reflow_agent(&mut self) {
         if self.config.discreet_mode {
-            let layout = AgentLayout::with_options(
-                self.viewport,
-                self.config.text_width,
-                self.config.agent_lines,
-            );
+            let layout = self.agent_layout();
             if layout.body.width == 0 || layout.body.height == 0 {
                 return;
             }
@@ -671,21 +837,27 @@ impl ReaderState {
                 self.agent.view.context_rows = 0;
             }
             self.agent.view.reflow(
-                &self.document.sections,
-                layout.net_text_width(self.agent.density),
+                &self.document,
+                layout
+                    .reading_body(self.agent.density, &self.config)
+                    .width
+                    .saturating_sub(self.agent.density.reserved_columns(self.viewport.width)),
+                usize::from(layout.net_text_height()),
+                &self.config,
                 self.position,
             );
         }
     }
 
     fn agent_body_height(&self) -> usize {
-        usize::from(
-            AgentLayout::with_options(
-                self.viewport,
-                self.config.text_width,
-                self.config.agent_lines,
-            )
-            .net_text_height(),
+        usize::from(self.agent_layout().net_text_height())
+    }
+
+    fn agent_layout(&self) -> AgentLayout {
+        AgentLayout::with_options(
+            self.viewport,
+            self.config.text_width,
+            self.config.agent_lines,
         )
     }
 
@@ -715,9 +887,11 @@ impl ReaderState {
         }
         let old = view.top;
         // At a short final window, forward navigation has no new content to reveal.
-        if delta > 0 && old.saturating_add(height) >= view.lines.len() {
+        let visible = view.visible(height).len();
+        if delta > 0 && old + visible >= view.lines.len() {
             return Vec::new();
         }
+        let delta = delta.min(visible as isize);
         let mut top = old.saturating_add_signed(delta).min(view.lines.len() - 1);
         let mut context = usize::from(overlap && top + 1 < view.lines.len());
         if context > 0 && view.lines[top].section != view.lines[top + 1].section {
@@ -764,6 +938,31 @@ impl ReaderState {
             ReaderAction::Confirm => {
                 let text = self.agent.command.take().unwrap_or_default();
                 let trimmed = text.trim();
+                let mut words = trimmed.split_whitespace();
+                if words.next() == Some("layout") {
+                    let typography = match (words.next(), words.next(), words.next()) {
+                        (None | Some("auto"), None, None) => Some(AgentTypography::default()),
+                        (Some(margin), Some(gap), None) => margin
+                            .parse::<u16>()
+                            .ok()
+                            .zip(gap.parse::<u16>().ok())
+                            .filter(|(margin, gap)| {
+                                *margin <= AgentTypography::MAX_MARGIN
+                                    && *gap <= AgentTypography::MAX_PARAGRAPH_GAP
+                            })
+                            .map(|(margin, paragraph_gap)| AgentTypography {
+                                margin,
+                                paragraph_gap,
+                            }),
+                        _ => None,
+                    };
+                    if let Some(typography) = typography {
+                        return self.update(ReaderAction::SetAgentTypography(typography));
+                    }
+                    self.agent.receipt =
+                        Some("Usage: :layout <margin 0-12> <paragraph gap 0-2> or :layout auto");
+                    return Vec::new();
+                }
                 if let Some(arg) = trimmed
                     .strip_prefix("lines")
                     .or_else(|| trimmed.strip_prefix("agent-lines"))
@@ -1081,6 +1280,7 @@ fn paginate_for_config(
     document: &BookDocument,
     viewport: Rect,
     config: &ReaderConfig,
+    position: TextPosition,
 ) -> Vec<Page> {
     if config.discreet_mode {
         return Vec::new();
@@ -1090,14 +1290,7 @@ fn paginate_for_config(
     } else {
         viewport.height.saturating_sub(2).max(1)
     };
-    paginate_with_options(
-        &document.sections,
-        viewport.width,
-        content_height,
-        config.text_width,
-        config.natural_breaks,
-        config.page_overlap,
-    )
+    paginate_document(document, viewport.width, content_height, config, position)
 }
 
 fn action_is_available_in_discreet(action: ReaderAction) -> bool {
@@ -1107,6 +1300,9 @@ fn action_is_available_in_discreet(action: ReaderAction) -> bool {
             | ReaderAction::Exit
             | ReaderAction::NextScreen
             | ReaderAction::PreviousScreen
+            | ReaderAction::ToggleAutoRead
+            | ReaderAction::AdjustAutoReadSeconds(_)
+            | ReaderAction::AdvanceAutoRead
             | ReaderAction::JumpStart
             | ReaderAction::JumpEnd
             | ReaderAction::ToggleDiscreet
@@ -1122,6 +1318,7 @@ fn action_is_available_in_discreet(action: ReaderAction) -> bool {
             | ReaderAction::TogglePageOverlap
             | ReaderAction::ToggleDensity
             | ReaderAction::SetAgentLines(_)
+            | ReaderAction::SetAgentTypography(_)
             | ReaderAction::CycleTheme
             | ReaderAction::SetReadingTheme(_)
     )
@@ -1227,6 +1424,7 @@ mod tests {
                     target: TextPosition::new(1, 4),
                 },
             ],
+            text_layout: Vec::new(),
             contents_source: ContentsSource::Document,
         };
         ReaderState::new(
@@ -1255,6 +1453,108 @@ mod tests {
         let before = state.position;
         state.resize(80, 24);
         assert_eq!(state.position, before);
+    }
+
+    #[test]
+    fn chinese_screens_cover_the_text_and_resume_at_the_same_source_position() {
+        use crate::storage::Store;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("长篇.txt");
+        let text = "个人自由需要公共论证，individual liberty 也需要面对 42 个反例。".repeat(24)
+            + "\n\n"
+            + &"　　现实的困难来自经验、责任与选择。".repeat(24);
+        std::fs::write(&file, &text).unwrap();
+        let doc = crate::book::load_txt(&file).unwrap();
+        assert_eq!(doc.sections[0].text, text);
+        let library = temp.path().join("library.json");
+        let mut store = Store::open(library.clone()).unwrap();
+        let id = store.add_book(&doc, &file).unwrap().id.clone();
+
+        for agent_mode in [false, true] {
+            for (width, height, measure) in [
+                (24, 8, if agent_mode { 20 } else { 22 }),
+                (80, 24, 60),
+                (124, 34, 60),
+            ] {
+                let mut config = ReaderConfig::default();
+                config.discreet_mode = agent_mode;
+                let mut reader = ReaderState::new(
+                    doc.clone(),
+                    id.clone(),
+                    Rect::new(0, 0, width, height),
+                    config.clone(),
+                    Progress::default(),
+                    Vec::new(),
+                );
+                let mut offset = 0;
+                let mut restored_at = None;
+                loop {
+                    let screen = reader.reading_screen().unwrap();
+                    assert_eq!(screen.start_position, TextPosition::new(0, offset));
+                    assert!(screen.end_position.char_offset > offset);
+                    let lines: Vec<_> = if agent_mode {
+                        reader
+                            .agent
+                            .view
+                            .visible(reader.agent_body_height())
+                            .iter()
+                            .map(|line| &line.line)
+                            .collect()
+                    } else {
+                        reader.pages[reader.current_page]
+                            .anchored_lines
+                            .iter()
+                            .collect()
+                    };
+                    assert!(lines.iter().all(|line| line.width() <= measure));
+                    if offset > 0 && restored_at.is_none() {
+                        restored_at = Some(reader.current_progress());
+                    }
+                    offset = screen.end_position.char_offset;
+                    if reader.update(ReaderAction::NextScreen).is_empty() {
+                        break;
+                    }
+                }
+                assert_eq!(offset, text.chars().count());
+                let progress = restored_at.unwrap();
+                store.set_progress(&id, progress);
+                store.save().unwrap();
+                let saved = Store::open(library.clone())
+                    .unwrap()
+                    .book_by_id(&id)
+                    .unwrap()
+                    .progress;
+                let mut reopened = ReaderState::new(
+                    doc.clone(),
+                    id.clone(),
+                    Rect::new(0, 0, 120, 30),
+                    config,
+                    saved,
+                    Vec::new(),
+                );
+                let assert_anchor = |reader: &ReaderState| {
+                    assert_eq!(reader.current_progress(), progress);
+                    let first = if agent_mode {
+                        &reader.agent.view.lines
+                            [reader.agent.view.top + reader.agent.view.context_rows]
+                            .line
+                    } else {
+                        let page = &reader.pages[reader.current_page];
+                        &page.anchored_lines[page.overlap_lines]
+                    };
+                    assert!(first.start_char <= progress.position.char_offset);
+                    assert!(progress.position.char_offset < first.end_char);
+                };
+                assert_anchor(&reopened);
+                reopened.resize(38, 15);
+                assert_anchor(&reopened);
+                reopened.update(ReaderAction::AdjustTextWidth(-6));
+                assert_anchor(&reopened);
+                reopened.update(ReaderAction::ResetTextWidth);
+                assert_anchor(&reopened);
+            }
+        }
     }
 
     #[test]
@@ -1433,6 +1733,141 @@ mod tests {
         s.resize(width, height);
         s.update(ReaderAction::ToggleDiscreet);
         s
+    }
+
+    #[test]
+    fn auto_read_advances_like_next_screen_and_stops_at_the_end() {
+        for (mut auto, mut manual) in [
+            (state(), state()),
+            (agent_state(80, 24), agent_state(80, 24)),
+        ] {
+            assert!(!auto.auto_reading());
+            auto.update(ReaderAction::ToggleAutoRead);
+            assert!(auto.auto_read_action(Instant::now()).is_none());
+
+            loop {
+                let deadline = auto.auto_read_at.unwrap();
+                let action = auto.auto_read_action(deadline).unwrap();
+                let effects = auto.update(action);
+                let manual_effects = manual.update(ReaderAction::NextScreen);
+                assert_eq!(effects.first(), manual_effects.first());
+                assert_eq!(auto.position, manual.position);
+                if effects.is_empty() {
+                    break;
+                }
+                assert_eq!(
+                    effects.last(),
+                    Some(&ReaderEffect::ScreenTurned(ScreenTurn::AutomaticForward))
+                );
+                assert_eq!(
+                    manual_effects.last(),
+                    Some(&ReaderEffect::ScreenTurned(ScreenTurn::ManualForward))
+                );
+            }
+            assert!(!auto.auto_reading());
+            assert!(auto
+                .auto_read_action(auto.new_auto_read_deadline())
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn auto_read_waits_for_reader_content_to_be_visible() {
+        let mut normal = state();
+        let mut agent = agent_state(80, 24);
+        for (reader, open, close) in [
+            (&mut normal, ReaderAction::OpenSearch, ReaderAction::Cancel),
+            (&mut agent, ReaderAction::OpenCommand, ReaderAction::Cancel),
+        ] {
+            reader.update(ReaderAction::ToggleAutoRead);
+            let position = reader.position;
+            for (open, close) in [
+                (open, close),
+                (ReaderAction::OpenHelp, ReaderAction::Cancel),
+                (ReaderAction::ToggleHidden, ReaderAction::ToggleHidden),
+            ] {
+                reader.update(open);
+                assert!(reader
+                    .auto_read_action(reader.auto_read_at.unwrap())
+                    .is_none());
+                assert!(reader.auto_read_countdown(Instant::now()).is_none());
+                reader.auto_read_at = Some(Instant::now());
+                reader.update(close);
+                assert_eq!(reader.position, position);
+                assert!(reader.auto_read_action(Instant::now()).is_none());
+            }
+            reader.update(ReaderAction::ToggleAutoRead);
+            assert!(!reader.auto_reading());
+        }
+    }
+
+    #[test]
+    fn changing_auto_read_speed_restarts_the_active_timer() {
+        let mut reader = state();
+        reader.update(ReaderAction::ToggleAutoRead);
+        let before = Instant::now();
+        assert_eq!(
+            reader.update(ReaderAction::AdjustAutoReadSeconds(-5)),
+            vec![ReaderEffect::SaveConfig]
+        );
+        assert!(reader
+            .auto_read_action(before + Duration::from_secs(24))
+            .is_none());
+        assert_eq!(
+            reader.auto_read_action(Instant::now() + Duration::from_secs(25)),
+            Some(ReaderAction::AdvanceAutoRead)
+        );
+    }
+
+    #[test]
+    fn countdown_covers_only_the_first_three_automatic_turns_per_start() {
+        let mut normal = agent_state(80, 24);
+        normal.update(ReaderAction::ToggleDiscreet);
+        normal.resize(80, 14);
+        for mut reader in [normal, agent_state(80, 24)] {
+            reader.update(ReaderAction::ToggleAutoRead);
+            reader.update(ReaderAction::NextScreen);
+            for _ in 0..3 {
+                let deadline = reader.auto_read_at.unwrap();
+                assert_eq!(
+                    reader.auto_read_countdown(deadline - Duration::from_millis(1500)),
+                    Some(2)
+                );
+                let action = reader.auto_read_action(deadline).unwrap();
+                assert!(!reader.update(action).is_empty());
+            }
+            let deadline = reader.auto_read_at.unwrap();
+            assert!(reader.auto_read_countdown(deadline).is_none());
+            let action = reader.auto_read_action(deadline).unwrap();
+            assert!(!reader.update(action).is_empty());
+
+            reader.update(ReaderAction::ToggleAutoRead);
+            assert!(reader.auto_read_countdown(Instant::now()).is_none());
+            reader.update(ReaderAction::ToggleAutoRead);
+            assert!(reader.auto_read_countdown(Instant::now()).is_some());
+        }
+    }
+
+    #[test]
+    fn reading_screen_measures_new_text_without_overlap_in_both_modes() {
+        for agent_mode in [false, true] {
+            let mut reader = state();
+            reader.document.sections.truncate(1);
+            reader.document.sections[0].text = "甲乙　a\n".repeat(100);
+            reader.metrics = reader.document.content_metrics();
+            reader.resize(80, 24);
+            if agent_mode {
+                reader.update(ReaderAction::ToggleDiscreet);
+            }
+            let first = reader.reading_screen().unwrap();
+            reader.update(ReaderAction::NextScreen);
+            let second = reader.reading_screen().unwrap();
+            assert_eq!(second.agent_mode, agent_mode);
+            assert_eq!(second.start_position, reader.position);
+            assert!(second.start_position >= first.end_position);
+            assert_eq!(second.text_rows + 1, first.text_rows);
+            assert_eq!(second.text_chars, 3 * second.text_rows);
+        }
     }
 
     #[test]
@@ -1656,7 +2091,7 @@ mod tests {
         let initial_pos = state.position;
         let effects = state.update(ReaderAction::AdjustTextWidth(-2));
         assert_eq!(effects, vec![ReaderEffect::SaveConfig]);
-        assert_eq!(state.config.text_width, Some(22)); // 24 - 2 = 22
+        assert_eq!(state.config.text_width, Some(20)); // 22 usable columns, minus 2.
         assert_eq!(state.position, initial_pos);
 
         // Adjust down to min clamp (20)

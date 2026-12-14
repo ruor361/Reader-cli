@@ -21,7 +21,7 @@ All paths in this table are relative to `src/`.
 | `paths.rs` | Default configuration, library, and local reading-data paths |
 | `config.rs` | Configuration defaults, loading/saving, display toggles, and legacy handling |
 | `atomic_file.rs` | Temporary-file writes, flush/sync, and atomic replacement |
-| `reading_data.rs` | UTC session events, checkpoints, bookmark operations, mirror reconciliation, and materialization |
+| `reading_data.rs` | UTC session events, checkpoints, bookmark operations, local page-turn timing, mirror reconciliation, and materialization |
 | `pagination.rs` | Unicode-width wrapping and runtime pages anchored to source positions |
 | `reader_state.rs` | Pure state transitions, navigation, overlays, notifications, and effects |
 | `reader_input.rs` | Reader key registries and key-to-action conversion |
@@ -152,6 +152,10 @@ or private source paths.
 - Content body dimensions are strictly unified between pagination and Ratatui
   paragraph rendering, eliminating secondary Ratatui wrapping and ensuring rendered
   lines stay synchronized with runtime page anchors.
+- Both views share the same section layout. EPUB block roles, inline emphasis,
+  and the distinction between XHTML source whitespace and explicit breaks are
+  recorded alongside the extracted text. Paragraph gaps and insets consume
+  screen cells without adding source characters or changing parser coordinates.
 - `SearchResult` records both `position` and `end_position` (`TextPosition`),
   mapping matched substrings across case-folding expansions and CJK scripts back
   to exact source character offsets.
@@ -162,9 +166,10 @@ or private source paths.
 - Search result navigation (`Overlay::SearchResults`) provides a browsable modal
   list with context previews, section indices, and interactive cursor selection (`S`),
   harmonized with `n` / `N` wrap-around jumps.
-- Reading width adjustment (`[` / `]` / `\`) dynamically resizes effective column
-  width clamped within `[20, viewport.width]`, triggers reflow while maintaining
-  exact source Unicode character anchors, and persists through `ReaderEffect::SaveConfig`.
+- Reading width adjustment (`[` / `]` / `\`) changes the maximum text measure,
+  capped by available columns. The default is 60 columns in both views. Reflow
+  places the line containing the exact source anchor at the start of new content,
+  and width changes persist through `ReaderEffect::SaveConfig`.
 - Immersive mode (`i`) reallocates the vertical space previously reserved for the
   status bar and HUD directly to the content body, repaginating for full screen
   density while keeping modal overlays and temporary notifications non-intrusive.

@@ -8,11 +8,15 @@ pub struct ReaderConfig {
     pub discreet_mode: bool,
     pub mouse_support: bool,
     pub text_width: Option<u16>,
-    /// Number of simulated agent session rows to render in Agent Terminal mode (Discreet Mode).
+    pub(crate) paragraph_style: ParagraphStyle,
+    pub(crate) paragraph_spacing: u16,
+    /// Number of rows reserved for activity in Agent Terminal mode (Discreet Mode).
     /// If None, dynamically calculated based on terminal viewport height.
     pub agent_lines: Option<u16>,
+    pub(crate) agent_typography: AgentTypography,
     pub immersive_mode: bool,
     pub page_overlap: bool,
+    auto_read_seconds: u16,
     pub natural_breaks: bool,
     pub library_dirs: Vec<PathBuf>,
     /// Bookshelf directory. Files added via `import` (or its `add` alias) are copied into
@@ -34,9 +38,13 @@ impl Default for ReaderConfig {
             discreet_mode: false,
             mouse_support: false,
             text_width: None,
+            paragraph_style: ParagraphStyle::Spacing,
+            paragraph_spacing: 1,
             agent_lines: None,
+            agent_typography: AgentTypography::default(),
             immersive_mode: false,
             page_overlap: true,
+            auto_read_seconds: 30,
             natural_breaks: true,
             library_dirs: Vec::new(),
             bookshelf_dir: None,
@@ -44,6 +52,43 @@ impl Default for ReaderConfig {
             reading_theme: crate::ui::ReadingTheme::Terminal,
             path: None,
         }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ParagraphStyle {
+    #[default]
+    Spacing,
+    Indent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct AgentTypography {
+    pub margin: u16,
+    pub paragraph_gap: u16,
+}
+
+impl AgentTypography {
+    pub const DEFAULT: Self = Self {
+        margin: 3,
+        paragraph_gap: 1,
+    };
+    pub const MAX_MARGIN: u16 = 12;
+    pub const MAX_PARAGRAPH_GAP: u16 = 2;
+
+    fn clamped(self) -> Self {
+        Self {
+            margin: self.margin.min(Self::MAX_MARGIN),
+            paragraph_gap: self.paragraph_gap.min(Self::MAX_PARAGRAPH_GAP),
+        }
+    }
+}
+
+impl Default for AgentTypography {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -120,6 +165,16 @@ impl ReaderConfig {
         self.page_overlap = !self.page_overlap;
     }
 
+    pub(crate) fn auto_read_seconds(&self) -> u16 {
+        self.auto_read_seconds
+    }
+
+    pub(crate) fn adjust_auto_read_seconds(&mut self, delta: i16) -> bool {
+        let previous = self.auto_read_seconds;
+        self.auto_read_seconds = clamp_auto_read_seconds(previous.saturating_add_signed(delta));
+        self.auto_read_seconds != previous
+    }
+
     pub fn toggle_natural_breaks(&mut self) {
         self.natural_breaks = !self.natural_breaks;
     }
@@ -142,9 +197,13 @@ struct ReaderConfigWire {
     privacy_mode: Option<bool>,
     mouse_support: bool,
     text_width: Option<u16>,
+    paragraph_style: ParagraphStyle,
+    paragraph_spacing: u16,
     agent_lines: Option<u16>,
+    agent_typography: AgentTypography,
     immersive_mode: bool,
     page_overlap: Option<bool>,
+    auto_read_seconds: u16,
     natural_breaks: Option<bool>,
     library_dirs: Vec<PathBuf>,
     bookshelf_dir: Option<PathBuf>,
@@ -161,9 +220,13 @@ impl Default for ReaderConfigWire {
             privacy_mode: None,
             mouse_support: config.mouse_support,
             text_width: config.text_width,
+            paragraph_style: config.paragraph_style,
+            paragraph_spacing: config.paragraph_spacing,
             agent_lines: config.agent_lines,
+            agent_typography: config.agent_typography,
             immersive_mode: config.immersive_mode,
             page_overlap: Some(config.page_overlap),
+            auto_read_seconds: config.auto_read_seconds,
             natural_breaks: Some(config.natural_breaks),
             library_dirs: config.library_dirs,
             bookshelf_dir: config.bookshelf_dir,
@@ -184,9 +247,15 @@ impl<'de> serde::Deserialize<'de> for ReaderConfig {
             discreet_mode: wire.discreet_mode.or(wire.privacy_mode).unwrap_or(false),
             mouse_support: wire.mouse_support,
             text_width: wire.text_width,
+            paragraph_style: wire.paragraph_style,
+            paragraph_spacing: wire
+                .paragraph_spacing
+                .min(AgentTypography::MAX_PARAGRAPH_GAP),
             agent_lines: wire.agent_lines,
+            agent_typography: wire.agent_typography.clamped(),
             immersive_mode: wire.immersive_mode,
             page_overlap: wire.page_overlap.unwrap_or(true),
+            auto_read_seconds: clamp_auto_read_seconds(wire.auto_read_seconds),
             natural_breaks: wire.natural_breaks.unwrap_or(true),
             library_dirs: wire.library_dirs,
             bookshelf_dir: wire.bookshelf_dir,
@@ -195,6 +264,10 @@ impl<'de> serde::Deserialize<'de> for ReaderConfig {
             path: None,
         })
     }
+}
+
+fn clamp_auto_read_seconds(seconds: u16) -> u16 {
+    seconds.clamp(5, 120)
 }
 
 #[cfg(test)]
@@ -210,8 +283,32 @@ mod tests {
         assert!(!config.mouse_support);
         assert_eq!(config.text_width, None);
         assert!(config.page_overlap);
+        assert_eq!(config.agent_typography.margin, 3);
+        assert_eq!(config.agent_typography.paragraph_gap, 1);
+        assert_eq!(config.auto_read_seconds(), 30);
         assert!(config.natural_breaks);
         assert!(config.bookshelf_dir.is_none());
+    }
+
+    #[test]
+    fn typography_loads_legacy_defaults_and_round_trips_overrides() {
+        let old: ReaderConfig = serde_json::from_str(
+            r#"{"text_width":48,"agent_typography":{"margin":4,"paragraph_gap":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.text_width, Some(48));
+        assert_eq!(old.paragraph_style, ParagraphStyle::Spacing);
+        assert_eq!(old.paragraph_spacing, 1);
+        assert_eq!(old.agent_typography.paragraph_gap, 0);
+
+        let customized: ReaderConfig = serde_json::from_str(
+            r#"{"text_width":64,"paragraph_style":"indent","paragraph_spacing":8}"#,
+        )
+        .unwrap();
+        let saved = serde_json::to_value(customized).unwrap();
+        assert_eq!(saved["text_width"], 64);
+        assert_eq!(saved["paragraph_style"], "indent");
+        assert_eq!(saved["paragraph_spacing"], 2);
     }
 
     #[test]
@@ -223,6 +320,7 @@ mod tests {
         assert!(!config.mouse_support);
         assert_eq!(config.text_width, None);
         assert!(config.page_overlap);
+        assert_eq!(config.auto_read_seconds(), 30);
         assert!(config.natural_breaks);
     }
 
@@ -239,6 +337,22 @@ mod tests {
         let loaded = ReaderConfig::open(path).unwrap();
         assert!(!loaded.show_progress);
         assert!(loaded.discreet_mode);
+    }
+
+    #[test]
+    fn auto_read_seconds_is_saved_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("configuration.json");
+        let mut config = ReaderConfig::open(path.clone()).unwrap();
+        assert!(config.adjust_auto_read_seconds(-5));
+        config.save().unwrap();
+        assert_eq!(ReaderConfig::open(path).unwrap().auto_read_seconds(), 25);
+
+        for (value, expected) in [(0, 5), (999, 120)] {
+            let config: ReaderConfig =
+                serde_json::from_value(serde_json::json!({"auto_read_seconds": value})).unwrap();
+            assert_eq!(config.auto_read_seconds(), expected);
+        }
     }
 
     #[test]

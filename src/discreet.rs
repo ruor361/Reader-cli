@@ -1,6 +1,7 @@
 //! Agent-style presentation for local reading. Legacy diagnostic exports remain compatible.
-use crate::book::{Section, TextPosition};
-use crate::pagination::{wrap_text_with_layout, AnchoredLine};
+use crate::book::{BookDocument, TextPosition};
+use crate::config::{ParagraphStyle, ReaderConfig};
+use crate::pagination::{layout_section, lines_fitting, AnchoredLine, DEFAULT_COMFORT_WIDTH};
 use ratatui::layout::Rect;
 
 pub const DISCREET_ERROR_LINE: &str =
@@ -185,20 +186,57 @@ impl AgentLayout {
         }
     }
 
-    /// Net width available for text based on density.
-    /// Comfortable: full body width with 2 columns margin.
-    /// Inspect: retains space for line number (7 cols: `NNN │ `).
-    pub fn net_text_width(&self, density: AgentDensity) -> u16 {
-        match density {
-            AgentDensity::Comfortable => self.body.width.saturating_sub(2).max(20),
-            AgentDensity::Inspect => self.body.width.saturating_sub(7).max(20),
+    pub(crate) fn reading_body(&self, density: AgentDensity, config: &ReaderConfig) -> Rect {
+        let width = self.header.width;
+        let prefix = density.reserved_columns(width);
+        let available = self.available_reading_width(density, config);
+        let margin = (width - prefix - available) / 2;
+        let prose = config
+            .text_width
+            .unwrap_or(DEFAULT_COMFORT_WIDTH as u16)
+            .max(20)
+            .min(available);
+        Rect {
+            x: self.header.x + margin,
+            width: prose + prefix,
+            ..self.body
         }
+    }
+
+    pub(crate) fn available_reading_width(
+        &self,
+        density: AgentDensity,
+        config: &ReaderConfig,
+    ) -> u16 {
+        let width = self
+            .header
+            .width
+            .saturating_sub(density.reserved_columns(self.header.width));
+        let margin = config
+            .agent_typography
+            .margin
+            .min(width.saturating_sub(20) / 2);
+        width - 2 * margin
     }
 
     /// Net visible lines available for verbatim prose.
     /// Subtracts the "● Assistant" and "[Output complete]" marker rows.
     pub fn net_text_height(&self) -> u16 {
-        self.body.height.saturating_sub(2).max(1)
+        if self.body.height == 0 {
+            0
+        } else {
+            self.body.height.saturating_sub(2).max(1)
+        }
+    }
+}
+
+impl AgentDensity {
+    pub(crate) fn reserved_columns(self, viewport_width: u16) -> u16 {
+        if self == Self::Inspect && viewport_width >= 15 {
+            7
+        } else {
+            0
+        }
     }
 }
 
@@ -220,41 +258,75 @@ pub(crate) struct AgentViewport {
     pub top: usize,
     pub context_rows: usize,
     width: u16,
+    typography: (ParagraphStyle, u16, bool),
 }
 
 impl AgentViewport {
-    pub fn reflow(&mut self, sections: &[Section], width: u16, position: TextPosition) {
-        if self.width != width || self.lines.is_empty() {
-            self.lines = sections
+    pub fn reflow(
+        &mut self,
+        document: &BookDocument,
+        width: u16,
+        height: usize,
+        config: &ReaderConfig,
+        position: TextPosition,
+    ) {
+        let typography = (
+            config.paragraph_style,
+            config.agent_typography.paragraph_gap,
+            config.natural_breaks,
+        );
+        if self.width != width || self.typography != typography || self.lines.is_empty() {
+            self.lines = document
+                .sections
                 .iter()
                 .enumerate()
                 .flat_map(|(section, source)| {
-                    wrap_text_with_layout(&source.text, usize::from(width.max(1)), true)
-                        .into_iter()
-                        .map(move |line| ContextLine { section, line })
+                    layout_section(
+                        &source.text,
+                        document.text_layout.get(section),
+                        usize::from(width),
+                        config.natural_breaks,
+                        config.paragraph_style,
+                        usize::from(config.agent_typography.paragraph_gap),
+                    )
+                    .into_iter()
+                    .map(move |line| ContextLine { section, line })
                 })
                 .collect();
             self.width = width;
+            self.typography = typography;
         }
         let anchor = self
             .lines
-            .iter()
-            .rposition(|line| line.position() <= position)
-            .unwrap_or(0);
+            .partition_point(|line| line.position() <= position)
+            .saturating_sub(1);
         self.context_rows = usize::from(
             self.context_rows > 0
                 && anchor > 0
+                && height >= 2 + self.lines[anchor].line.gap_before
                 && self.lines[anchor - 1].section == self.lines[anchor].section,
         );
         self.top = anchor.saturating_sub(self.context_rows);
     }
 
-    pub fn visible(&self, height: u16) -> &[ContextLine] {
+    pub fn visible(&self, height: usize) -> &[ContextLine] {
         let start = self.top.min(self.lines.len());
-        &self.lines[start
-            ..start
-                .saturating_add(usize::from(height))
-                .min(self.lines.len())]
+        let count = lines_fitting(self.lines[start..].iter().map(|line| &line.line), height);
+        &self.lines[start..start + count]
+    }
+
+    pub fn previous_screen_start(&self, height: usize) -> usize {
+        let mut top = self.top.saturating_sub(usize::from(self.context_rows == 0));
+        let mut rows = 1;
+        while top > 0 {
+            let cost = 1 + self.lines[top].line.gap_before;
+            if rows + cost > height {
+                break;
+            }
+            rows += cost;
+            top -= 1;
+        }
+        top.min(self.top.saturating_sub(1))
     }
 }
 

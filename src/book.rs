@@ -158,8 +158,39 @@ pub struct BookDocument {
     pub format: BookFormat,
     pub metadata: BookMetadata,
     pub sections: Vec<Section>,
+    /// EPUB display metadata, indexed by section. Offsets refer to the unchanged section text.
+    pub text_layout: Vec<SectionTextLayout>,
     pub contents: Vec<ContentsEntry>,
     pub contents_source: ContentsSource,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SectionTextLayout {
+    pub(crate) blocks: Vec<(std::ops::Range<usize>, TextBlock)>,
+    pub(crate) soft_breaks: Vec<usize>,
+    pub(crate) extra_break_rows: Vec<(usize, usize)>,
+    pub(crate) emphasis: Vec<(std::ops::Range<usize>, bool)>,
+}
+
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TextBlock {
+    #[default]
+    Prose,
+    Quote,
+    ListItem,
+    Heading,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +364,7 @@ pub fn load_txt(path: &Path) -> Result<BookDocument> {
         format: BookFormat::Txt,
         metadata,
         sections,
+        text_layout: Vec::new(),
         contents,
         contents_source: ContentsSource::Generated,
     })
@@ -350,6 +382,7 @@ pub struct ExtractedXhtml {
     pub text: String,
     pub source_map: Vec<Option<usize>>,
     pub anchors: HashMap<String, usize>,
+    layout: SectionTextLayout,
 }
 
 #[derive(Debug)]
@@ -402,6 +435,7 @@ pub fn load_epub(path: &Path) -> Result<BookDocument> {
     }
 
     let mut sections = Vec::new();
+    let mut text_layout = Vec::new();
     let mut spine_targets = HashMap::new();
     for itemref in opf_doc
         .descendants()
@@ -420,6 +454,7 @@ pub fn load_epub(path: &Path) -> Result<BookDocument> {
             let title = chapter_title_from_html(&html)
                 .unwrap_or_else(|| format!("Chapter {}", sections.len() + 1));
             let section_index = sections.len();
+            text_layout.push(extracted.layout);
             sections.push(Section {
                 title,
                 text: extracted.text,
@@ -463,6 +498,7 @@ pub fn load_epub(path: &Path) -> Result<BookDocument> {
             section_count,
         },
         sections,
+        text_layout,
         contents,
         contents_source,
     })
@@ -538,6 +574,7 @@ pub fn load_pdf(path: &Path) -> Result<BookDocument> {
             section_count,
         },
         sections,
+        text_layout: Vec::new(),
         contents,
         contents_source,
     })
@@ -1263,10 +1300,22 @@ fn extract_xml_text_slice(slice: &str, base_offset: usize, raw: &mut Vec<(char, 
     }
 }
 
-fn traverse_xml_node(node: roxmltree::Node<'_, '_>, source: &str, raw: &mut Vec<(char, usize)>) {
+#[derive(Default)]
+struct XhtmlBreaks {
+    hard: Vec<usize>,
+    explicit: Vec<usize>,
+}
+
+fn traverse_xml_node(
+    node: roxmltree::Node<'_, '_>,
+    source: &str,
+    raw: &mut Vec<(char, usize)>,
+    breaks: &mut XhtmlBreaks,
+    in_pre: bool,
+) {
     if node.is_root() {
         for child in node.children() {
-            traverse_xml_node(child, source, raw);
+            traverse_xml_node(child, source, raw, breaks, in_pre);
         }
     } else if node.is_element() {
         let tag = node.tag_name().name().to_ascii_lowercase();
@@ -1274,17 +1323,25 @@ fn traverse_xml_node(node: roxmltree::Node<'_, '_>, source: &str, raw: &mut Vec<
             return;
         }
         if tag == "br" {
+            breaks.hard.push(node.range().start);
+            breaks.explicit.push(node.range().start);
             if raw.last().is_none_or(|(c, _)| *c != '\n') {
                 raw.push(('\n', node.range().start));
             }
             return;
         }
         let is_block = is_block_tag(&tag);
+        if is_block {
+            breaks.hard.push(node.range().start);
+        }
         if is_block && raw.last().is_some_and(|(c, _)| *c != '\n') {
             raw.push(('\n', node.range().start));
         }
         for child in node.children() {
-            traverse_xml_node(child, source, raw);
+            traverse_xml_node(child, source, raw, breaks, in_pre || tag == "pre");
+        }
+        if is_block {
+            breaks.hard.push(node.range().end);
         }
         if is_block && raw.last().is_some_and(|(c, _)| *c != '\n') {
             raw.push(('\n', node.range().end));
@@ -1292,6 +1349,11 @@ fn traverse_xml_node(node: roxmltree::Node<'_, '_>, source: &str, raw: &mut Vec<
     } else if node.is_text() {
         let range = node.range();
         if let Some(text_slice) = source.get(range.start..range.end) {
+            if in_pre {
+                breaks
+                    .hard
+                    .extend(text_slice.match_indices('\n').map(|(i, _)| range.start + i));
+            }
             extract_xml_text_slice(text_slice, range.start, raw);
         }
     }
@@ -1301,8 +1363,18 @@ pub fn extract_xhtml(html: &str) -> ExtractedXhtml {
     let preprocessed = html.replace("&nbsp;", "&#160;");
     if let Ok(document) = Document::parse(&preprocessed) {
         let mut raw = Vec::with_capacity(html.len());
-        traverse_xml_node(document.root(), &preprocessed, &mut raw);
+        let mut breaks = XhtmlBreaks::default();
+        traverse_xml_node(document.root(), &preprocessed, &mut raw, &mut breaks, false);
         let (text, source_map) = normalize_raw_xhtml_text(&raw);
+        let layout = xhtml_text_layout(
+            &text,
+            &source_map,
+            &breaks,
+            document.descendants().filter_map(|node| {
+                let tag = node.tag_name().name().to_ascii_lowercase();
+                text_tag(&tag).map(|kind| (node.range(), kind))
+            }),
+        );
         let mut anchors = HashMap::new();
         for (id, source) in html_anchor_sources(html) {
             let char_offset = source_map
@@ -1317,6 +1389,7 @@ pub fn extract_xhtml(html: &str) -> ExtractedXhtml {
             text,
             source_map,
             anchors,
+            layout,
         };
     }
 
@@ -1333,6 +1406,9 @@ fn fallback_extract_xhtml(html: &str) -> ExtractedXhtml {
     let mut entity_source = 0;
     let mut in_skip = false;
     let mut skip_tag = String::new();
+    let mut tags = Vec::new();
+    let mut open_tags = Vec::new();
+    let mut breaks = XhtmlBreaks::default();
 
     for (source, ch) in html.char_indices() {
         if in_skip {
@@ -1364,15 +1440,33 @@ fn fallback_extract_xhtml(html: &str) -> ExtractedXhtml {
             '>' => {
                 in_tag = false;
                 let tag_lower = current_tag.to_ascii_lowercase();
+                if let Some(kind) = text_tag(&tag_lower) {
+                    if is_closing || tag_lower == "p" {
+                        if let Some(index) =
+                            open_tags.iter().rposition(|(tag, _)| tag == &tag_lower)
+                        {
+                            let (_, start) = open_tags.remove(index);
+                            tags.push((start..source, kind));
+                        }
+                    }
+                    if !is_closing {
+                        open_tags.push((tag_lower.clone(), source + 1));
+                    }
+                }
                 if !is_closing && is_skip_tag(&tag_lower) {
                     in_skip = true;
                     skip_tag = tag_lower;
                 } else if tag_lower == "br" {
+                    breaks.hard.push(source);
+                    breaks.explicit.push(source);
                     if raw.last().is_none_or(|(c, _)| *c != '\n') {
                         raw.push(('\n', source));
                     }
-                } else if is_block_tag(&tag_lower) && raw.last().is_none_or(|(c, _)| *c != '\n') {
-                    raw.push(('\n', source));
+                } else if is_block_tag(&tag_lower) {
+                    breaks.hard.push(source);
+                    if raw.last().is_none_or(|(c, _)| *c != '\n') {
+                        raw.push(('\n', source));
+                    }
                 }
             }
             '&' if !in_tag => {
@@ -1399,7 +1493,13 @@ fn fallback_extract_xhtml(html: &str) -> ExtractedXhtml {
         }
     }
 
+    tags.extend(
+        open_tags
+            .into_iter()
+            .filter_map(|(tag, start)| text_tag(&tag).map(|kind| (start..html.len(), kind))),
+    );
     let (text, source_map) = normalize_raw_xhtml_text(&raw);
+    let layout = xhtml_text_layout(&text, &source_map, &breaks, tags);
     let mut anchors = HashMap::new();
     for (id, source) in html_anchor_sources(html) {
         let char_offset = source_map
@@ -1415,7 +1515,73 @@ fn fallback_extract_xhtml(html: &str) -> ExtractedXhtml {
         text,
         source_map,
         anchors,
+        layout,
     }
+}
+
+enum TextTag {
+    Block(TextBlock),
+    Emphasis { bold: bool },
+}
+
+fn text_tag(tag: &str) -> Option<TextTag> {
+    let block = match tag {
+        "p" => TextBlock::Prose,
+        "blockquote" => TextBlock::Quote,
+        "li" | "dt" | "dd" => TextBlock::ListItem,
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => TextBlock::Heading,
+        "strong" | "b" => return Some(TextTag::Emphasis { bold: true }),
+        "em" | "i" => return Some(TextTag::Emphasis { bold: false }),
+        _ => return None,
+    };
+    Some(TextTag::Block(block))
+}
+
+fn xhtml_text_layout(
+    text: &str,
+    source_map: &[Option<usize>],
+    breaks: &XhtmlBreaks,
+    tags: impl IntoIterator<Item = (std::ops::Range<usize>, TextTag)>,
+) -> SectionTextLayout {
+    let mut layout = SectionTextLayout::default();
+    let mapped: Vec<_> = source_map
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, source)| source.map(|source| (source, offset)))
+        .collect();
+    for (range, kind) in tags {
+        let start = mapped.partition_point(|&(source, _)| source < range.start);
+        let end = mapped.partition_point(|&(source, _)| source < range.end);
+        if start < end {
+            let chars = mapped[start].1..mapped[end - 1].1 + 1;
+            match kind {
+                TextTag::Block(block) => layout.blocks.push((chars, block)),
+                TextTag::Emphasis { bold } => layout.emphasis.push((chars, bold)),
+            }
+        }
+    }
+    layout.blocks.sort_by_key(|(range, _)| range.start);
+    for (offset, ch) in text.chars().enumerate() {
+        if ch == '\n' {
+            // Normalized lines start and end with a mapped source character.
+            let before = source_map[offset - 1].unwrap_or_default();
+            let after = source_map[offset + 1].unwrap_or_default();
+            let next_hard = breaks.hard.partition_point(|&source| source <= before);
+            if breaks
+                .hard
+                .get(next_hard)
+                .is_none_or(|&source| source > after)
+            {
+                layout.soft_breaks.push(offset);
+            }
+            let start = breaks.explicit.partition_point(|&source| source <= before);
+            let end = breaks.explicit.partition_point(|&source| source < after);
+            if end > start + 1 {
+                layout.extra_break_rows.push((offset + 1, end - start - 1));
+            }
+        }
+    }
+    layout
 }
 
 pub fn legacy_extract_xhtml(html: &str) -> (String, Vec<Option<usize>>) {
@@ -1856,6 +2022,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn epub_layout_distinguishes_paragraphs_soft_wraps_and_explicit_breaks() {
+        use crate::{config::ParagraphStyle, pagination::layout_section};
+
+        let extracted = extract_xhtml(
+            "<html><body><h2>论证</h2>\n<p>思考\n与<strong>自由</strong><br/>续行<br/><br/>留白</p>
+            <p>下一段</p><blockquote><p>原话</p><p>第二句</p></blockquote>
+            <ol><li>第一项</li><li><em>第二项</em></li></ol></body></html>",
+        );
+        assert_eq!(
+            extracted.text,
+            "论证\n思考\n与自由\n续行\n留白\n下一段\n原话\n第二句\n第一项\n第二项"
+        );
+        assert_eq!(extracted.layout.soft_breaks, [5]);
+        assert_eq!(extracted.layout.emphasis[0], (7..9, true));
+        let render =
+            |style| layout_section(&extracted.text, Some(&extracted.layout), 60, true, style, 1);
+        let spacing = render(ParagraphStyle::Spacing);
+        let text: Vec<_> = spacing.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            text,
+            [
+                "论证",
+                "思考 与自由",
+                "续行",
+                "留白",
+                "下一段",
+                "原话",
+                "第二句",
+                "第一项",
+                "第二项"
+            ]
+        );
+        assert_eq!(spacing[0].block, TextBlock::Heading);
+        assert_eq!(spacing[1].gap_before, 1);
+        assert_eq!(spacing[2].gap_before, 0);
+        assert_eq!(spacing[3].gap_before, 1);
+        assert_eq!(spacing[4].gap_before, 1);
+        assert_eq!((spacing[5].block, spacing[5].indent), (TextBlock::Quote, 4));
+        assert_eq!(
+            (spacing[7].block, spacing[7].indent),
+            (TextBlock::ListItem, 2)
+        );
+        assert_eq!(spacing[2].start_char, 10);
+
+        let indent = render(ParagraphStyle::Indent);
+        assert_eq!(indent[1].indent, 4);
+        assert_eq!(indent[2].indent, 0);
+        assert_eq!(indent[3].gap_before, 1);
+        assert_eq!((indent[4].indent, indent[4].gap_before), (4, 0));
+    }
+
+    #[test]
+    fn epub_paragraph_starts_preserve_unicode_positions_and_inline_breaks() {
+        let html = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>首行<br/>次行</p><p> </p><p><em>下一段</em></p></body></html>"#;
+        let extracted = extract_xhtml(html);
+        assert_eq!(extracted.text, "首行\n次行\n下一段");
+        assert_eq!(
+            extracted.layout.blocks,
+            [(0..5, TextBlock::Prose), (6..9, TextBlock::Prose)]
+        );
+        let malformed = extract_xhtml("<html><body><p>开头<br>续行</p><p>第二段</p></body>");
+        assert_eq!(malformed.text, "开头\n续行\n第二段");
+        assert_eq!(
+            malformed.layout.blocks,
+            [(0..5, TextBlock::Prose), (6..9, TextBlock::Prose)]
+        );
+    }
+
+    #[test]
     fn txt_sections_legacy_split_on_blank_lines() {
         let sections = legacy_split_txt_sections("one\n\ntwo\n\nthree");
         assert_eq!(sections.len(), 3);
@@ -1958,6 +2193,7 @@ mod tests {
                 text: "Hello Rust reader".into(),
             }],
             contents: Vec::new(),
+            text_layout: Vec::new(),
             contents_source: ContentsSource::Generated,
         };
         let results = document.search("rust");
@@ -1986,6 +2222,7 @@ mod tests {
                 text: "İX".into(),
             }],
             contents: Vec::new(),
+            text_layout: Vec::new(),
             contents_source: ContentsSource::Generated,
         };
 
@@ -2020,6 +2257,7 @@ mod tests {
                 text: "这是一个关于阅读器的测试内容，阅读器非常高效。".into(),
             }],
             contents: Vec::new(),
+            text_layout: Vec::new(),
             contents_source: ContentsSource::Generated,
         };
 
@@ -2138,6 +2376,7 @@ mod tests {
                 text: "Hello Rust reader".into(),
             }],
             contents: Vec::new(),
+            text_layout: Vec::new(),
             contents_source: ContentsSource::Generated,
         };
 

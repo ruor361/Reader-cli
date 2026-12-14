@@ -181,11 +181,11 @@ fn run() -> Result<()> {
             if let Some(file) = cli.file_path() {
                 let entry = import_book_from_cli(&mut store, &config, file)?;
                 open_book_in_reader(entry, &mut store, &mut config)?;
-            } else if cli.agent {
+            } else if config.discreet_mode {
                 let entry = store
                     .last_book()?
                     .with_context(|| {
-                        "No recent book found. Pass a book path with `reader --agent <FILE>`."
+                        "No recent book found. Open a book with `reader <FILE>` or `reader shelf`."
                     })?
                     .clone();
                 open_book_in_reader(entry, &mut store, &mut config)?;

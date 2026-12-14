@@ -18,6 +18,7 @@ pub const IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 const EVENTS_DIR: &str = "reading-events";
 const BOOKMARK_OPS_DIR: &str = "bookmark-ops";
+const PAGE_TURNS_DIR: &str = "page-turns";
 const MANIFEST_FILE: &str = "manifest.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -37,6 +38,112 @@ pub struct ReadingEvent {
 pub struct StoredReadingEvent {
     pub id: String,
     pub event: ReadingEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ReadingScreen {
+    pub start_position: TextPosition,
+    pub end_position: TextPosition,
+    pub text_chars: usize,
+    pub text_rows: usize,
+    pub agent_mode: bool,
+}
+
+impl ReadingScreen {
+    pub fn from_lines<'a>(
+        start_position: TextPosition,
+        end_position: TextPosition,
+        agent_mode: bool,
+        lines: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        let (text_rows, text_chars) = lines.fold((0, 0), |(rows, chars), line| {
+            (
+                rows + 1,
+                chars + line.chars().filter(|ch| !ch.is_whitespace()).count(),
+            )
+        });
+        Self {
+            start_position,
+            end_position,
+            text_chars,
+            text_rows,
+            agent_mode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ScreenTurn {
+    ManualForward,
+    ManualBackward,
+    AutomaticForward,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct PageTurn {
+    book_id: String,
+    #[serde(with = "time::serde::rfc3339")]
+    turned_at: OffsetDateTime,
+    parser_version: u32,
+    turn: ScreenTurn,
+    #[serde(flatten)]
+    screen: ReadingScreen,
+    next_position: TextPosition,
+    dwell_ms: u64,
+    auto_read_seconds: Option<u16>,
+}
+
+#[derive(Default)]
+pub(crate) struct ScreenDwell {
+    screen: Option<ReadingScreen>,
+    visible_since: Option<Instant>,
+    elapsed: Duration,
+}
+
+impl ScreenDwell {
+    pub fn set_screen(&mut self, screen: Option<ReadingScreen>) {
+        if self.screen != screen {
+            *self = Self {
+                screen,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub fn resume(&mut self, now: Instant) {
+        if self.screen.is_some() {
+            self.visible_since.get_or_insert(now);
+        }
+    }
+
+    pub fn pause(&mut self, now: Instant) {
+        if let Some(start) = self.visible_since.take() {
+            self.elapsed += now.saturating_duration_since(start);
+        }
+    }
+
+    pub fn turn(
+        &mut self,
+        book_id: &str,
+        turned_at: OffsetDateTime,
+        turn: ScreenTurn,
+        next_position: TextPosition,
+        auto_read_seconds: Option<u16>,
+    ) -> Option<PageTurn> {
+        let elapsed = std::mem::take(&mut self.elapsed);
+        let screen = self.screen.filter(|screen| screen.text_chars > 0)?;
+        (!elapsed.is_zero()).then(|| PageTurn {
+            book_id: book_id.to_owned(),
+            turned_at,
+            parser_version: crate::book::CURRENT_PARSER_VERSION,
+            turn,
+            screen,
+            next_position,
+            dwell_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            auto_read_seconds,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -183,6 +290,15 @@ impl ReadingDataStore {
             }
         }
         Ok(warnings)
+    }
+
+    pub(crate) fn append_page_turn(&self, turn: &PageTurn) -> Result<()> {
+        let file_name = format!("{}.json", Uuid::new_v4());
+        write_json_record(
+            &self.local_root.join(PAGE_TURNS_DIR).join(file_name),
+            turn,
+            "page turn",
+        )
     }
 
     pub fn append_bookmark_add(&self, book_id: &str, bookmark: &Bookmark) -> Result<Vec<String>> {
@@ -917,9 +1033,58 @@ mod tests {
                 text: "abcdefghij".into(),
             }],
             contents: Vec::new(),
+            text_layout: Vec::new(),
             contents_source: crate::book::ContentsSource::Generated,
         };
         store.add_book(&document, path).unwrap();
+    }
+
+    #[test]
+    fn page_turn_records_visible_time_and_stays_local() {
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("local");
+        let cloud = root.path().join("cloud");
+        let data = ReadingDataStore::new(local.clone(), Some(cloud.clone()));
+        let screen = ReadingScreen::from_lines(
+            TextPosition::new(0, 1),
+            TextPosition::new(0, 7),
+            false,
+            ["甲乙", " a b "].into_iter(),
+        );
+        let mut dwell = ScreenDwell::default();
+        dwell.set_screen(Some(screen));
+        let now = Instant::now();
+        dwell.resume(now);
+        dwell.resume(now + Duration::from_secs(1));
+        dwell.pause(now + Duration::from_secs(2));
+        dwell.set_screen(Some(screen));
+        dwell.resume(now + Duration::from_secs(10));
+        dwell.pause(now + Duration::from_secs(13));
+        let turn = dwell
+            .turn(
+                "book",
+                OffsetDateTime::UNIX_EPOCH,
+                ScreenTurn::AutomaticForward,
+                TextPosition::new(0, 8),
+                Some(30),
+            )
+            .unwrap();
+        data.append_page_turn(&turn).unwrap();
+        let path = fs::read_dir(local.join(PAGE_TURNS_DIR))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let recorded: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(recorded["dwell_ms"], 5000);
+        assert_eq!(recorded["text_chars"], 4);
+        assert_eq!(recorded["text_rows"], 2);
+        assert_eq!(recorded["turn"], "automatic_forward");
+        assert_eq!(recorded["auto_read_seconds"], 30);
+        assert_eq!(recorded["start_position"]["char_offset"], 1);
+        assert_eq!(recorded["end_position"]["char_offset"], 7);
+        assert!(!cloud.join(PAGE_TURNS_DIR).exists());
     }
 
     #[test]

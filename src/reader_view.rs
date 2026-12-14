@@ -1,10 +1,15 @@
+use std::time::Instant;
+
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::book::ContentsSource;
-use crate::discreet::{AgentDensity, AgentLayout, AgentViewMode};
+use crate::book::{ContentsSource, TextBlock};
+use crate::discreet::{AgentLayout, AgentViewMode};
+use crate::pagination::{resolved_content_width, wrap_text, AnchoredLine};
 use crate::reader_input::{DISCREET_BINDINGS, LOCAL_COMMANDS, READING_BINDINGS};
 use crate::reader_state::{
     format_tenths, ContentsNavigator, NotificationKind, Overlay, ReaderState,
@@ -12,18 +17,15 @@ use crate::reader_state::{
 use crate::ui::{centered_rect, fill_background, help_lines, hud_chunks, Palette};
 
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, state: &ReaderState) {
+    let countdown = state.auto_read_countdown(Instant::now());
     let palette = if state.config.discreet_mode {
         Palette::terminal().discreet_mode()
     } else {
         Palette::for_reading_theme(state.config.reading_theme)
     };
     fill_background(frame, palette);
-    if state.hidden {
-        draw_hidden(frame, palette);
-        return;
-    }
-    if state.config.discreet_mode {
-        draw_discreet(frame, state, palette);
+    if state.config.discreet_mode || state.hidden {
+        draw_agent_terminal(frame, state, countdown, palette);
         return;
     }
 
@@ -38,7 +40,7 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, state: &ReaderState) {
             status_area,
         );
         frame.render_widget(
-            Paragraph::new(context_action_line(state, palette)).style(palette.base()),
+            Paragraph::new(context_action_line(state, countdown, palette)).style(palette.base()),
             action_area,
         );
         body_area
@@ -56,6 +58,14 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, state: &ReaderState) {
             body_area,
             notification.text.as_str(),
             notification.kind,
+            palette,
+        );
+    } else if let Some(seconds) = countdown.filter(|_| state.config.immersive_mode) {
+        draw_notification(
+            frame,
+            body_area,
+            &format!("{seconds}s"),
+            NotificationKind::Info,
             palette,
         );
     }
@@ -113,7 +123,18 @@ fn status_line(state: &ReaderState, palette: Palette) -> Line<'static> {
     Line::from(spans)
 }
 
-fn reading_footer_line(state: &ReaderState, palette: Palette) -> Line<'static> {
+fn auto_read_status(state: &ReaderState, countdown: Option<u64>) -> Option<String> {
+    state.auto_reading().then(|| match countdown {
+        Some(seconds) => format!("Next in {seconds}s · a pause"),
+        None => format!("{}s · a pause", state.config.auto_read_seconds()),
+    })
+}
+
+fn reading_footer_line(
+    state: &ReaderState,
+    countdown: Option<u64>,
+    palette: Palette,
+) -> Line<'static> {
     let width = usize::from(state.viewport.width);
     let tenths = state.progress_tenths();
     let percent_str = format_tenths(tenths);
@@ -121,22 +142,25 @@ fn reading_footer_line(state: &ReaderState, palette: Palette) -> Line<'static> {
     let section_count = state.document.sections.len();
     let section_info = format!("{}/{}", section_idx + 1, section_count.max(1));
 
+    let mut left_spans = vec![Span::styled(format!(" {percent_str} "), palette.accent())];
+    if let Some(status) = auto_read_status(state, countdown) {
+        left_spans.push(Span::styled(format!("[{status}] "), palette.accent()));
+    }
     if width < 54 {
-        return Line::from(vec![
-            Span::styled(format!(" {percent_str} "), palette.accent()),
+        left_spans.extend([
             Span::styled("· ", palette.muted()),
             Span::styled(format!("Sec {section_info}"), palette.body()),
             Span::styled("  [?]", palette.muted()),
         ]);
+        return Line::from(left_spans);
     }
 
-    let left_spans = vec![Span::styled(format!(" {percent_str} "), palette.accent())];
     let right_spans = vec![
         Span::styled(format!("Section {section_info}   "), palette.body()),
         Span::styled("[? help] ", palette.muted()),
     ];
 
-    let left_width = percent_str.width() + 2;
+    let left_width = left_spans.iter().map(Span::width).sum::<usize>();
     let right_width = section_info.width() + 19;
     let available_bar = width.saturating_sub(left_width + right_width + 4);
 
@@ -166,9 +190,13 @@ fn reading_footer_line(state: &ReaderState, palette: Palette) -> Line<'static> {
     }
 }
 
-fn context_action_line(state: &ReaderState, palette: Palette) -> Line<'static> {
+fn context_action_line(
+    state: &ReaderState,
+    countdown: Option<u64>,
+    palette: Palette,
+) -> Line<'static> {
     match &state.overlay {
-        Overlay::None => reading_footer_line(state, palette),
+        Overlay::None => reading_footer_line(state, countdown, palette),
         Overlay::Percent(_) => prompt_actions(
             &[("Enter", "Jump"), ("Backspace", "Edit"), ("Esc", "Cancel")],
             palette,
@@ -235,10 +263,7 @@ fn prompt_actions(actions: &[(&str, &str)], palette: Palette) -> Line<'static> {
 }
 
 fn reading_text_area(area: Rect, text_width: Option<u16>) -> Rect {
-    let available = area.width.saturating_sub(2).max(1);
-    let width = text_width
-        .map(|width| width.max(20).min(available))
-        .unwrap_or_else(|| available.min(crate::pagination::DEFAULT_COMFORT_WIDTH as u16));
+    let width = (resolved_content_width(area.width, text_width) as u16).min(area.width);
     Rect::new(
         area.x + (area.width.saturating_sub(width)) / 2,
         area.y,
@@ -266,7 +291,7 @@ fn draw_notification(
     );
     frame.render_widget(Clear, area);
     let style = match kind {
-        NotificationKind::Info => palette.accent(),
+        NotificationKind::Info | NotificationKind::AutoReadInterval => palette.accent(),
         NotificationKind::Success => palette.success(),
         NotificationKind::Error => palette.error(),
     };
@@ -442,109 +467,111 @@ fn draw_search(
 
 fn render_reading_lines(state: &ReaderState, palette: Palette) -> Vec<Line<'static>> {
     let page = &state.pages[state.current_page];
-    let overlap_count = page.overlap_lines;
-    let relevant_matches: Vec<(usize, usize, usize)> = if state.search_results.is_empty() {
-        Vec::new()
+    let matches: Vec<_> = state
+        .search_results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| result.position.section_index == page.section_index)
+        .map(|(index, result)| {
+            (
+                index,
+                result.position.char_offset,
+                result.end_position.char_offset,
+            )
+        })
+        .collect();
+    let mut output = Vec::new();
+    for (index, line) in page.anchored_lines.iter().enumerate() {
+        if index > 0 {
+            output.extend((0..line.gap_before).map(|_| Line::default()));
+        }
+        output.push(render_source_line(
+            state,
+            palette,
+            page.section_index,
+            line,
+            index < page.overlap_lines,
+            &matches,
+        ));
+    }
+    output
+}
+
+fn render_source_line(
+    state: &ReaderState,
+    palette: Palette,
+    section: usize,
+    line: &AnchoredLine,
+    is_overlap: bool,
+    matches: &[(usize, usize, usize)],
+) -> Line<'static> {
+    let mut base = if is_overlap {
+        palette.muted()
     } else {
-        state
-            .search_results
-            .iter()
-            .enumerate()
-            .filter(|(_, result)| result.position.section_index == page.section_index)
-            .map(|(idx, result)| {
-                (
-                    idx,
-                    result.position.char_offset,
-                    result.end_position.char_offset,
-                )
-            })
-            .collect()
+        palette.body()
     };
-
-    if relevant_matches.is_empty() {
-        return page
-            .lines
-            .iter()
-            .enumerate()
-            .map(|(idx, line)| {
-                let style = if idx < overlap_count {
-                    palette.muted()
+    if line.block == TextBlock::Heading {
+        base = base.add_modifier(Modifier::BOLD);
+    }
+    let emphasis = state
+        .document
+        .text_layout
+        .get(section)
+        .map(|layout| layout.emphasis.as_slice())
+        .unwrap_or_default();
+    let emphasis: Vec<_> = emphasis
+        .iter()
+        .filter(|(range, _)| range.start < line.end_char && range.end > line.start_char)
+        .collect();
+    let mut spans = Vec::new();
+    if line.indent > 0 {
+        spans.push(Span::raw(" ".repeat(line.indent)));
+    }
+    if line.char_offsets.is_empty()
+        || (emphasis.is_empty()
+            && !matches
+                .iter()
+                .any(|&(_, start, end)| start < line.end_char && end > line.start_char))
+    {
+        spans.push(Span::styled(line.text.clone(), base));
+        return Line::from(spans);
+    }
+    let mut offset_index = 0;
+    let mut run_style = base;
+    let mut run = String::new();
+    for grapheme in line.text.graphemes(true) {
+        let end_index = offset_index + grapheme.chars().count();
+        let source = &line.char_offsets[offset_index..end_index];
+        offset_index = end_index;
+        let mut style = base;
+        for (range, bold) in &emphasis {
+            if source.iter().any(|offset| range.contains(offset)) {
+                style = style.add_modifier(if *bold {
+                    Modifier::BOLD
                 } else {
-                    palette.body()
-                };
-                Line::from(Span::styled(line.clone(), style))
-            })
-            .collect();
-    }
-
-    let mut rendered_lines = Vec::with_capacity(page.anchored_lines.len());
-    for (line_idx, line) in page.anchored_lines.iter().enumerate() {
-        if line.text.is_empty() {
-            rendered_lines.push(Line::from(""));
-            continue;
-        }
-
-        let base_style = if line_idx < overlap_count {
-            palette.muted()
-        } else {
-            palette.body()
-        };
-
-        let has_overlap = relevant_matches
-            .iter()
-            .any(|&(_, start, end)| start < line.end_char && end > line.start_char);
-
-        if !has_overlap || line.char_offsets.is_empty() {
-            rendered_lines.push(Line::from(Span::styled(line.text.clone(), base_style)));
-            continue;
-        }
-
-        let chars: Vec<char> = line.text.chars().collect();
-        let mut spans = Vec::new();
-        let mut span_chars = String::new();
-        let mut current_style = None;
-
-        for (i, &ch) in chars.iter().enumerate() {
-            let src_offset = line.char_offsets.get(i).copied().unwrap_or(line.start_char);
-            let mut char_style = base_style;
-            for &(match_idx, m_start, m_end) in &relevant_matches {
-                if src_offset >= m_start && src_offset < m_end {
-                    if match_idx == state.search_index {
-                        char_style = palette.search_match_current();
-                        break;
-                    } else {
-                        char_style = palette.search_match_secondary();
-                    }
-                }
-            }
-
-            match current_style {
-                None => {
-                    current_style = Some(char_style);
-                    span_chars.push(ch);
-                }
-                Some(style) if style == char_style => {
-                    span_chars.push(ch);
-                }
-                Some(style) => {
-                    spans.push(Span::styled(std::mem::take(&mut span_chars), style));
-                    current_style = Some(char_style);
-                    span_chars.push(ch);
-                }
+                    Modifier::ITALIC
+                });
             }
         }
-
-        if !span_chars.is_empty() {
-            spans.push(Span::styled(
-                span_chars,
-                current_style.unwrap_or(base_style),
-            ));
+        for &(index, start, end) in matches {
+            if source.iter().any(|&offset| start <= offset && offset < end) {
+                if index == state.search_index {
+                    style = palette.search_match_current();
+                    break;
+                }
+                style = palette.search_match_secondary();
+            }
         }
-
-        rendered_lines.push(Line::from(spans));
+        if style != run_style && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), run_style));
+        }
+        run_style = style;
+        run.push_str(grapheme);
     }
-
-    rendered_lines
+    if !run.is_empty() {
+        spans.push(Span::styled(run, run_style));
+    }
+    Line::from(spans)
 }
 
 fn draw_search_results(
@@ -868,214 +895,280 @@ fn split_row_line(
     Line::from(spans)
 }
 
-fn generate_agent_header_lines(
-    target_height: usize,
-    state: &ReaderState,
+const AGENT_WORKSPACE: &str = "work-proj";
+
+// This transcript depicts a sample workspace. The renderer only displays strings.
+const AGENT_ACTIVITY: &[(&str, &str)] = &[
+    (
+        r#"list_files path="src""#,
+        "Found separate modules for argument parsing, workspace discovery, and configuration loading.",
+    ),
+    (
+        r#"read_file path="src/cli.rs""#,
+        "The parser preserves flags explicitly supplied by the caller so they can override workspace defaults.",
+    ),
+    (
+        r#"run_command command="cargo test --lib""#,
+        "The baseline tests cover default values, explicit command flags, and malformed configuration.",
+    ),
+    (
+        r#"search query="resolve_config""#,
+        "The command entry point resolves settings once and passes the result to validation and execution.",
+    ),
+    (
+        r#"read_file path="src/config.rs""#,
+        "The loader applies the built-in defaults first, then merges workspace and local configuration.",
+    ),
+    (
+        r#"read_file path="Cargo.toml""#,
+        "The manifest keeps the CLI and reusable configuration code in the same workspace and test suite.",
+    ),
+    (
+        r#"search query="WORK_PROJ_CONFIG""#,
+        "The environment override selects the config file before any values are merged with command flags.",
+    ),
+    (
+        r#"read_file path="src/workspace.rs""#,
+        "Workspace discovery walks toward the nearest manifest and uses that directory to resolve config paths.",
+    ),
+    (
+        r#"read_file path="src/paths.rs""#,
+        "Paths are normalized when they enter the loader, so later steps can use the resolved paths directly.",
+    ),
+    (
+        r#"search query="merge_overrides""#,
+        "Both commands use the same merge function. Its tests cover omitted flags and explicitly empty values.",
+    ),
+    (
+        r#"read_file path="src/args.rs""#,
+        "Omitted optional arguments are left unset during parsing, which preserves any value loaded from config.",
+    ),
+    (
+        r#"read_file path="src/error.rs""#,
+        "Configuration errors keep the failing field and its source so the caller can correct the right file.",
+    ),
+    (
+        r#"list_files path="tests""#,
+        "Found CLI and workspace integration tests",
+    ),
+    (
+        r#"read_file path="tests/config.rs""#,
+        "The precedence fixtures set the same option at each layer and assert that the explicit flag wins.",
+    ),
+    (
+        r#"read_file path="tests/cli.rs""#,
+        "Checked the invalid-argument case",
+    ),
+    (
+        r#"run_command command="cargo test --test cli""#,
+        "The CLI tests cover missing values, unsupported options, and a successful report command.",
+    ),
+    (
+        r#"read_file path="tests/workspace.rs""#,
+        "Reviewed relative and absolute paths",
+    ),
+    (
+        r#"search query="current_dir""#,
+        "Found a single working-directory lookup",
+    ),
+    (
+        r#"read_file path="src/command.rs""#,
+        "Traced decisions after config is merged",
+    ),
+    (
+        r#"read_file path="src/report.rs""#,
+        "Output comes from the resolved settings",
+    ),
+    (
+        r#"search query="default_profile""#,
+        "Confirmed the fallback profile",
+    ),
+    (
+        r#"read_file path="src/profile.rs""#,
+        "Reviewed profile name normalization",
+    ),
+    (
+        r#"read_file path="tests/profiles.rs""#,
+        "Profile overrides have dedicated cases",
+    ),
+    (
+        r#"run_command command="cargo check --tests""#,
+        "Test targets compiled",
+    ),
+    (
+        r#"read_file path="src/output.rs""#,
+        "Checked quiet and verbose output",
+    ),
+    (
+        r#"search query="write_report""#,
+        "Report writes share the same entry point",
+    ),
+    (
+        r#"read_file path="tests/output.rs""#,
+        "Checked the empty-report fixture",
+    ),
+    (
+        r#"read_file path="src/input.rs""#,
+        "Located validation before execution",
+    ),
+    (
+        r#"search query="validate_profile""#,
+        "Checked missing-profile handling",
+    ),
+    (
+        r#"read_file path="tests/fixtures/base.toml""#,
+        "Compared fixture and CLI defaults",
+    ),
+    (
+        r#"read_file path="tests/fixtures/local.toml""#,
+        "Verified project-level overrides",
+    ),
+    (
+        r#"run_command command="cargo fmt -- --check""#,
+        "Formatting check passed",
+    ),
+    (
+        r#"search query="ConfigError""#,
+        "Compared the config error call sites",
+    ),
+    (
+        r#"read_file path="src/main.rs""#,
+        "Confirmed exit status propagation",
+    ),
+    (
+        r#"read_file path="tests/errors.rs""#,
+        "Checked malformed input cases",
+    ),
+    (
+        r#"run_command command="cargo clippy --all-targets""#,
+        "Lint check completed",
+    ),
+    (
+        r#"read_file path="src/metadata.rs""#,
+        "Checked workspace metadata defaults",
+    ),
+    (
+        r#"search query="load_workspace""#,
+        "Traced nested workspace discovery",
+    ),
+    (
+        r#"read_file path="tests/discovery.rs""#,
+        "Verified the nested workspace fixtures",
+    ),
+    (
+        r#"read_file path="src/cache.rs""#,
+        "Checked what the loader caches",
+    ),
+    (
+        r#"search query="invalidate_config""#,
+        "Cache keys account for active overrides",
+    ),
+    (
+        r#"run_command command="cargo test --workspace""#,
+        "Workspace checks passed",
+    ),
+    (
+        r#"read_file path="README.md""#,
+        "Compared documented options with the CLI",
+    ),
+    (
+        r#"read_file path="docs/configuration.md""#,
+        "Checked the configuration examples",
+    ),
+    (
+        r#"run_command command="git status --short""#,
+        "Source review complete",
+    ),
+];
+
+const FOLDED_TASK_OUTPUT: &[&str] = &[
+    "❯ cargo test --lib",
+    "● run_command(cargo test --lib)",
+    "  ⎿ Running library tests for config precedence, workspace paths, and report output",
+    "   Compiling work-proj v0.1.0",
+    "   Finished `test` profile [unoptimized + debuginfo]",
+    "   Running tests from src/lib.rs",
+    "   test config::defaults ... ok",
+    "   test config::overrides ... ok",
+    "   test cli::args ... ok",
+    "   test workspace::paths ... ok",
+    "   test output::summary ... ok",
+    "   test result: ok. 5 passed",
+    "  ✓ Test runner finished. The explicit flags override config defaults and validation errors keep their context.",
+];
+
+fn wrap_agent_text(
+    text: &str,
+    width: u16,
+    prefix: &'static str,
+    continuation: &'static str,
     palette: Palette,
-    start: usize,
-    end: usize,
-) -> Vec<Line<'static>> {
-    if target_height == 0 {
-        return Vec::new();
-    }
-    let spinner_frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let now_millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let spin_idx = ((now_millis / 100) % (spinner_frames.len() as u128)) as usize;
-    let spinner = agent_symbol(spinner_frames[spin_idx], "*");
-    let section_count = state.document.sections.len();
-    let current_section = state.current_section() + 1;
-    let tip = match (now_millis / 4000) % 4 {
-        0 => "_Tip: When fixing lifetime warnings, check reference scopes first.",
-        1 => "_Tip: Pass `--fix` to automatically apply suggestions where supported.",
-        2 => "_Tip: Use `cargo check --tests` to verify test harness coverage quickly.",
-        _ => "_Tip: Keep data mutations localized to minimize lock contention.",
-    };
-
-    let inspect_line = Line::from(vec![
-        Span::styled(format!("{} ", agent_symbol("❯", ">")), palette.accent()),
-        Span::styled("inspect context", palette.body()),
-    ]);
-    let tool_call_line = Line::from(vec![
-        Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
-        Span::styled("Read(local chunk)", palette.body()),
-    ]);
-    let tool_res_line = Line::from(vec![Span::styled(
-        format!(
-            "  {} Loaded source range {start}–{end}",
-            agent_symbol("⎿", "\\")
-        ),
-        palette.muted(),
-    )]);
-
-    if target_height == 1 {
-        return vec![Line::from(vec![
-            Span::styled(format!("{spinner} "), palette.accent()),
-            Span::styled(
-                format!("Reviewing AST · Read(local chunk) · range {start}–{end}"),
-                palette.body(),
-            ),
-        ])];
-    }
-    if target_height == 2 {
-        return vec![
-            Line::from(vec![
-                Span::styled(format!("{spinner} "), palette.accent()),
-                Span::styled(
-                    format!(
-                        "Running code review analyzer... reading AST section {current_section}"
-                    ),
-                    palette.accent(),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
-                Span::styled(
-                    format!("Read(local chunk) · range {start}–{end} · Loaded source range"),
-                    palette.body(),
-                ),
-            ]),
-        ];
-    }
-    if target_height == 3 {
-        return vec![
-            Line::from(vec![
-                Span::styled(format!("{spinner} "), palette.accent()),
-                Span::styled(
-                    format!("Running code review analyzer... reading section {current_section}"),
-                    palette.accent(),
-                ),
-            ]),
-            tool_call_line,
-            tool_res_line,
-        ];
-    }
-
-    let format_label = match state.document.format {
-        crate::book::BookFormat::Epub => "EPUB",
-        crate::book::BookFormat::Pdf => "PDF",
-        crate::book::BookFormat::Txt => "TXT",
-        crate::book::BookFormat::Mobi => "MOBI",
-    };
-    let density_label = match state.agent.density {
-        AgentDensity::Comfortable => "comfortable",
-        AgentDensity::Inspect => "inspect",
-    };
-
-    let mut pool: Vec<Line<'static>> = vec![
-        inspect_line,
-        Line::from(vec![
-            Span::styled(format!("{spinner} "), palette.accent()),
-            Span::styled(
-                format!("Running code review analyzer... reading AST for section {current_section}/{section_count}"),
-                palette.accent(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(format!("  {} Running command -- ", agent_symbol("❯", ">")), palette.muted()),
-            Span::styled("cargo clippy --workspace --all-targets -- -D warnings", palette.body()),
-        ]),
-        Line::styled(format!("  {tip}"), palette.muted()),
-        Line::from(vec![
-            Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled("Context initialized", palette.body()),
-        ]),
-        Line::styled("  workspace: Reader-cli · session: local · mode: audit", palette.muted()),
-        tool_call_line,
-        tool_res_line,
-        Line::styled(
-            format!(
-                "  {} Target: {format_label} · Sections: {section_count} · Encoding: UTF-8",
-                agent_symbol("⎿", "\\")
-            ),
-            palette.muted(),
-        ),
-        Line::from(vec![
-            Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled(
-                format!("Context updated · Waiting for continuation · density: {density_label}"),
-                palette.muted(),
-            ),
-        ]),
-        Line::styled("  ✓ Unicode Standard Annex #14 line-breaking engine active (Unicode 15.0.0)", palette.muted()),
-        Line::from(vec![
-            Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled(r#"read_file path="src/discreet.rs" offset=1 limit=12"#, palette.body()),
-        ]),
-        Line::styled(format!("    {} Checked layout bounds & zero-leakage frame isolation [OK]", agent_symbol("⎿", "\\")), palette.muted()),
-        Line::from(vec![
-            Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled(r#"read_file path="src/reader_view.rs" offset=825 limit=16"#, palette.body()),
-        ]),
-        Line::styled(format!("    {} Validated terminal view renderer & palette inheritance [OK]", agent_symbol("⎿", "\\")), palette.muted()),
-        Line::from(vec![
-            Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled(r#"read_file path="src/pagination.rs" offset=40 limit=10"#, palette.body()),
-        ]),
-        Line::styled(format!("    {} Verified stable TextPosition character anchors across reflow [OK]", agent_symbol("⎿", "\\")), palette.muted()),
-        Line::styled("  Memory: AST cache warm · 18,420 syntax nodes indexed", palette.muted()),
-        Line::styled("  Worker: background disk persistence channel idle (0 queued)", palette.muted()),
-        Line::styled("  Snapshot: journal transaction committed · durable barrier synced", palette.muted()),
-        Line::from(vec![
-            Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled(r#"read_file path="src/book.rs" offset=1 limit=20"#, palette.body()),
-        ]),
-        Line::styled(format!("    {} Checked format decoders (EPUB/PDF/TXT/MOBI) [OK]", agent_symbol("⎿", "\\")), palette.muted()),
-        Line::from(vec![
-            Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled(r#"read_file path="src/storage.rs" offset=100 limit=15"#, palette.body()),
-        ]),
-        Line::styled(format!("    {} Verified SHA-256 deduplication and sidecar journal sync [OK]", agent_symbol("⎿", "\\")), palette.muted()),
-        Line::from(vec![
-            Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled(r#"read_file path="src/tui.rs" offset=50 limit=16"#, palette.body()),
-        ]),
-        Line::styled(format!("    {} Verified ConPTY event loop and alternate screen guards [OK]", agent_symbol("⎿", "\\")), palette.muted()),
-        Line::from(vec![
-            Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled(r#"read_file path="src/shelf.rs" offset=30 limit=14"#, palette.body()),
-        ]),
-        Line::styled(format!("    {} Reconciled bookshelf store, sidecars, and OPDS feeds [OK]", agent_symbol("⎿", "\\")), palette.muted()),
-    ];
-
-    if target_height <= pool.len() {
-        pool.truncate(target_height);
-        pool
-    } else {
-        let mut lines = pool;
-        let mut idx = 1;
-        while lines.len() < target_height {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
-                Span::styled(
-                    format!(r#"read_chunk index={idx} status=synced hash=verified"#),
-                    palette.muted(),
-                ),
-            ]));
-            if lines.len() < target_height {
-                lines.push(Line::styled(
-                    format!(
-                        "    {} Verified AST node consistency for block #{idx} [OK]",
-                        agent_symbol("⎿", "\\")
-                    ),
-                    palette.muted(),
-                ));
-            }
-            idx += 1;
-        }
-        lines.truncate(target_height);
-        lines
-    }
+) -> impl Iterator<Item = Line<'static>> {
+    let indent = prefix.width().max(continuation.width());
+    wrap_text(text, usize::from(width).saturating_sub(indent))
+        .into_iter()
+        .enumerate()
+        .map(move |(index, line)| {
+            let prefix = if index == 0 { prefix } else { continuation };
+            Line::styled(format!("{prefix}{line}"), palette.muted())
+        })
 }
 
-fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: Palette) {
-    let layout = AgentLayout::with_options(
-        frame.area(),
-        state.config.text_width,
-        state.config.agent_lines,
-    );
+fn append_agent_activity(
+    lines: &mut Vec<Line<'static>>,
+    count: usize,
+    skip: usize,
+    width: u16,
+    palette: Palette,
+) -> usize {
+    let limit = lines.len() + count;
+    let mut shown = 0;
+    for (tool, result) in AGENT_ACTIVITY
+        .iter()
+        .cycle()
+        .skip(skip % AGENT_ACTIVITY.len())
+    {
+        if lines.len() == limit {
+            break;
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {} ", agent_symbol("●", "*")), palette.accent()),
+            Span::styled(
+                truncate_width(tool, usize::from(width.saturating_sub(4))),
+                palette.body(),
+            ),
+        ]));
+        lines.extend(
+            wrap_agent_text(
+                result,
+                width,
+                agent_symbol("    ⎿ ", "    \\ "),
+                "      ",
+                palette,
+            )
+            .take(limit - lines.len()),
+        );
+        shown += 1;
+    }
+    shown
+}
+
+fn draw_agent_terminal(
+    frame: &mut ratatui::Frame<'_>,
+    state: &ReaderState,
+    countdown: Option<u64>,
+    palette: Palette,
+) {
+    let in_agent_mode = state.config.discreet_mode;
+    let layout = if in_agent_mode {
+        AgentLayout::with_options(
+            frame.area(),
+            state.config.text_width,
+            state.config.agent_lines,
+        )
+    } else {
+        AgentLayout::new(frame.area(), None)
+    };
     if frame.area().height < 6 || layout.body.width == 0 {
         frame.render_widget(
             Paragraph::new("Resize terminal").style(palette.muted()),
@@ -1083,8 +1176,10 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
         );
         return;
     }
+
+    let view_height = layout.net_text_height();
+    let mut output_area = layout.body;
     let (start, end, total) = state.physical_row_range();
-    let net_height = layout.net_text_height();
     let width = frame.area().width;
 
     // 1. Top Session Context Banner (Full mode only)
@@ -1093,7 +1188,7 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
             split_row_line(
                 vec![
                     Span::styled("workspace: ", palette.muted()),
-                    Span::styled("Reader-cli", palette.body()),
+                    Span::styled(AGENT_WORKSPACE, palette.body()),
                 ],
                 vec![
                     Span::styled("session: ", palette.muted()),
@@ -1104,7 +1199,7 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
             split_row_line(
                 vec![
                     Span::styled("mode: ", palette.muted()),
-                    Span::styled("Agent Terminal Reading", palette.body()),
+                    Span::styled("review", palette.body()),
                 ],
                 vec![
                     Span::styled("file: ", palette.muted()),
@@ -1120,19 +1215,104 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
         frame.render_widget(Paragraph::new(banner_lines), layout.banner);
     }
 
-    // 2. Session Context & Tool Activity (header)
-    let header_lines = generate_agent_header_lines(
-        usize::from(layout.header.height),
-        state,
-        palette,
-        start,
-        end,
-    );
-    frame.render_widget(Paragraph::new(header_lines), layout.header);
+    // Both states share the same transcript up to the current local read.
+    let spinner = ["⠋", "⠙", "⠹", "⠸"][state.agent.reads % 4];
+    let mut activity = vec![
+        Line::from(vec![
+            Span::styled(format!("{} ", agent_symbol("❯", ">")), palette.accent()),
+            Span::styled("inspect context", palette.body()),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{} ", agent_symbol(spinner, "*")), palette.accent()),
+            Span::styled(
+                truncate_width(
+                    "Thinking · trace config precedence from workspace defaults to CLI flags",
+                    usize::from(width.saturating_sub(2)),
+                ),
+                palette.muted(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
+            Span::styled("Context initialized", palette.body()),
+        ]),
+    ];
+    if layout.mode == AgentViewMode::Compact {
+        activity.push(Line::styled(
+            format!("  workspace: {AGENT_WORKSPACE} · session: local"),
+            palette.muted(),
+        ));
+    }
+    let transcript_rows = usize::from(layout.header.height).saturating_sub(activity.len() + 2);
+    let tools_shown = append_agent_activity(&mut activity, transcript_rows, 0, width, palette);
+    activity.extend([
+        Line::from(vec![
+            Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
+            Span::styled("Read(local chunk)", palette.body()),
+        ]),
+        Line::styled(
+            format!(
+                "  {} Loaded source range {start}–{end}",
+                agent_symbol("⎿", "\\")
+            ),
+            palette.muted(),
+        ),
+    ]);
 
-    // 3. Assistant Response (body)
+    let activity_height = (activity.len() as u16).min(layout.header.height);
+    let activity_area = Rect::new(
+        layout.header.x,
+        layout.header.bottom() - activity_height,
+        layout.header.width,
+        activity_height,
+    );
+    let first_activity = activity.len() - usize::from(activity_height);
+    activity.drain(..first_activity);
+    frame.render_widget(Paragraph::new(activity), activity_area);
+
     let mut body_lines = Vec::new();
-    if state.agent.help {
+    if state.hidden || !state.agent.help {
+        let heading = Line::from(vec![
+            Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
+            Span::styled("Assistant", palette.body()),
+        ]);
+        if state.hidden {
+            body_lines.push(heading);
+        } else {
+            let heading_area = Rect {
+                height: 1,
+                ..layout.body
+            };
+            frame.render_widget(Paragraph::new(heading), heading_area);
+        }
+    }
+    if state.hidden {
+        let output_rows = usize::from(layout.body.height.saturating_sub(2));
+        let output_end = body_lines.len() + output_rows;
+        body_lines.extend(
+            FOLDED_TASK_OUTPUT
+                .iter()
+                .copied()
+                .flat_map(|line| {
+                    let text = line.trim_start();
+                    let indent = &line[..line.len() - text.len()];
+                    wrap_agent_text(text, layout.body.width, indent, indent, palette)
+                })
+                .take(output_rows),
+        );
+        let extra_rows = output_end - body_lines.len();
+        append_agent_activity(
+            &mut body_lines,
+            extra_rows,
+            tools_shown,
+            layout.body.width,
+            palette,
+        );
+        body_lines.push(Line::styled(
+            "[Output folded · F12 restore]",
+            palette.muted(),
+        ));
+    } else if state.agent.help {
         let mut help_entries = vec![
             Line::from("Local commands · j/k scroll · Esc close"),
             Line::from(""),
@@ -1144,15 +1324,17 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
         );
         help_entries.push(Line::from(""));
         help_entries.push(Line::from("Executable local commands:"));
-        help_entries.extend(
-            LOCAL_COMMANDS
-                .iter()
-                .map(|(name, _)| Line::from(format!("  :{:<11} execute command", name))),
-        );
+        help_entries.extend(LOCAL_COMMANDS.iter().map(|(name, _)| {
+            if *name == "layout" {
+                Line::from("  :layout <margin> <paragraph gap> | :layout auto")
+            } else {
+                Line::from(format!("  :{:<11} execute command", name))
+            }
+        }));
         let visible_help = help_entries
             .into_iter()
             .skip(state.agent.help_offset)
-            .take(usize::from(net_height));
+            .take(usize::from(view_height));
         for line in visible_help {
             body_lines.push(Line::from(vec![
                 Span::styled("  ", palette.muted()),
@@ -1160,58 +1342,75 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
             ]));
         }
     } else {
-        body_lines.push(Line::from(vec![
-            Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
-            Span::styled("Assistant", palette.body()),
-        ]));
-
-        let visible_lines = state.agent.view.visible(net_height);
+        output_area = layout.reading_body(state.agent.density, &state.config);
+        output_area.y += 1;
+        output_area.height = output_area.height.saturating_sub(1);
+        let visible_lines = state.agent.view.visible(usize::from(view_height));
         for (i, vline) in visible_lines.iter().enumerate() {
-            let line_num = start + i;
-            let is_overlap = i < state.agent.view.context_rows;
-            let text_style = if is_overlap {
-                palette.muted()
-            } else {
-                palette.body()
-            };
-            let raw_text = &vline.line.text;
-            match state.agent.density {
-                AgentDensity::Comfortable => {
-                    body_lines.push(Line::from(vec![Span::styled(raw_text.clone(), text_style)]));
-                }
-                AgentDensity::Inspect => {
-                    body_lines.push(Line::from(vec![
-                        Span::styled(format!("{:>4} │ ", line_num), palette.muted()),
-                        Span::styled(raw_text.clone(), text_style),
-                    ]));
-                }
+            if i > 0 {
+                body_lines.extend((0..vline.line.gap_before).map(|_| Line::default()));
             }
+            let line_num = start + i;
+            let mut line = render_source_line(
+                state,
+                palette,
+                vline.section,
+                &vline.line,
+                i < state.agent.view.context_rows,
+                &[],
+            );
+            if state.agent.density.reserved_columns(width) != 0 {
+                let number = if line_num > 9999 {
+                    "…".to_owned()
+                } else {
+                    line_num.to_string()
+                };
+                line.spans
+                    .insert(0, Span::styled(format!("{number:>4} │ "), palette.muted()));
+            }
+            body_lines.push(line);
         }
 
-        if layout.body.height > net_height + 1 {
+        if layout.body.height > view_height + 1 {
             body_lines.push(Line::from(vec![Span::styled(
                 "  [Output complete]",
                 palette.muted(),
             )]));
         }
     }
-    frame.render_widget(Paragraph::new(body_lines), layout.body);
+    frame.render_widget(Paragraph::new(body_lines), output_area);
 
     // 4. Activity & Actions (footer)
-    let current_chunk = (start / net_height as usize).saturating_add(1);
-    let total_chunks = (total / net_height as usize).max(1);
-    let chunk_label = format!("chunk {current_chunk}/{total_chunks}");
-
-    let status_hint = match state.agent.receipt {
-        Some(receipt) => format!("✓ {receipt}"),
-        None if state.agent.command.is_some() => {
-            "Enter execute · Esc cancel · Tab complete".to_string()
-        }
-        None if state.agent.help => "j/k scroll · Esc close".to_string(),
-        None => "j/k scroll · : cmd · / find · F12 fold".to_string(),
+    let chunk_label = if in_agent_mode {
+        let rows = usize::from(view_height);
+        let current_chunk = (start / rows).saturating_add(1);
+        let total_chunks = (total / rows).max(1);
+        format!("chunk {current_chunk}/{total_chunks}")
+    } else {
+        String::new()
     };
 
-    let prompt_spans = match &state.agent.command {
+    let command = state.agent.command.as_ref().filter(|_| !state.hidden);
+    let receipt = state.agent.receipt.filter(|_| !state.hidden);
+    let mut status_hint = match receipt {
+        Some(receipt) => format!("✓ {receipt}"),
+        None if command.is_some() => "Enter execute · Esc cancel · Tab complete".to_string(),
+        None if !state.hidden && state.agent.help => "j/k scroll · Esc close".to_string(),
+        None => "j/k scroll · : cmd · F12 toggle output".to_string(),
+    };
+    if !state.hidden && command.is_none() && !state.agent.help {
+        if let Some(status) = auto_read_status(state, countdown) {
+            status_hint.insert_str(0, &format!("{status} · "));
+        } else if let Some(notice) = state
+            .notification
+            .as_ref()
+            .filter(|notice| notice.kind == NotificationKind::AutoReadInterval)
+        {
+            status_hint.insert_str(0, &format!("{} · ", notice.text));
+        }
+    }
+
+    let prompt_spans = match command {
         Some(text) => vec![
             Span::styled(format!("{} :", agent_symbol("❯", ">")), palette.accent()),
             Span::styled(text.clone(), palette.body()),
@@ -1232,7 +1431,14 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
             split_row_line(
                 vec![
                     Span::styled("activity: ", palette.muted()),
-                    Span::styled("init ✓   read ✓   render ✓", palette.accent()),
+                    Span::styled(
+                        if in_agent_mode {
+                            "init ✓   read ✓   render ✓"
+                        } else {
+                            "context ready"
+                        },
+                        palette.accent(),
+                    ),
                 ],
                 vec![Span::styled(chunk_label, palette.muted())],
                 width,
@@ -1255,7 +1461,7 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
     };
     frame.render_widget(Paragraph::new(footer_lines), layout.footer);
 
-    if let Some(text) = state.agent.command.as_ref() {
+    if let Some(text) = command {
         let prompt_row_offset = if layout.mode == AgentViewMode::Full && layout.footer.height >= 3 {
             2
         } else {
@@ -1265,184 +1471,6 @@ fn draw_discreet(frame: &mut ratatui::Frame<'_>, state: &ReaderState, palette: P
         let col = (3 + text.width() as u16).min(layout.footer.width.saturating_sub(1));
         frame.set_cursor_position((layout.footer.x + col, row));
     }
-}
-
-// Deliberately accepts no ReaderState, document, notification or input buffer.
-fn draw_hidden(frame: &mut ratatui::Frame<'_>, palette: Palette) {
-    let layout = AgentLayout::new(frame.area(), None);
-    let width = frame.area().width;
-
-    if layout.mode == AgentViewMode::Full && layout.banner.height >= 3 {
-        let banner_lines = vec![
-            split_row_line(
-                vec![
-                    Span::styled("workspace: ", palette.muted()),
-                    Span::styled("Reader-cli", palette.body()),
-                ],
-                vec![
-                    Span::styled("session: ", palette.muted()),
-                    Span::styled("local", palette.body()),
-                ],
-                width,
-            ),
-            split_row_line(
-                vec![
-                    Span::styled("mode: ", palette.muted()),
-                    Span::styled("Agent Terminal Reading", palette.body()),
-                ],
-                vec![
-                    Span::styled("file: ", palette.muted()),
-                    Span::styled("context.txt", palette.body()),
-                ],
-                width,
-            ),
-            Line::styled(
-                agent_symbol("─", "-").repeat(usize::from(width)),
-                palette.muted(),
-            ),
-        ];
-        frame.render_widget(Paragraph::new(banner_lines), layout.banner);
-    }
-
-    let inspect_line = Line::from(vec![
-        Span::styled(format!("{} ", agent_symbol("❯", ">")), palette.accent()),
-        Span::styled("cargo test --workspace --lib", palette.body()),
-    ]);
-    let tool_call_line = Line::from(vec![
-        Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
-        Span::styled(
-            r#"run_command(command="cargo test --workspace --lib")"#,
-            palette.body(),
-        ),
-    ]);
-    let tool_res_line = Line::styled(
-        format!(
-            "  {} Executing runner in isolated process · Output folded [38 passed]",
-            agent_symbol("⎿", "\\")
-        ),
-        palette.muted(),
-    );
-
-    let header_lines = if layout.mode == AgentViewMode::Full {
-        vec![inspect_line, tool_call_line, tool_res_line]
-    } else {
-        match layout.header.height {
-            1 => vec![tool_call_line],
-            _ => vec![tool_call_line, tool_res_line],
-        }
-    };
-    frame.render_widget(Paragraph::new(header_lines), layout.header);
-
-    // Render simulated tool execution output into layout.body to replace the book text completely
-    let mut body_lines = Vec::new();
-    body_lines.push(Line::from(vec![
-        Span::styled(format!("{} ", agent_symbol("●", "*")), palette.accent()),
-        Span::styled(
-            r#"run_command command="cargo test --workspace --lib""#,
-            palette.body(),
-        ),
-    ]));
-    body_lines.push(Line::styled(
-        "   Compiling reader v0.1.0 (G:/Document/reader/Reader-cli)",
-        palette.muted(),
-    ));
-    body_lines.push(Line::styled("   Checking ratatui v0.29.0", palette.muted()));
-    body_lines.push(Line::styled(
-        "   Checking crossterm v0.28.1",
-        palette.muted(),
-    ));
-    body_lines.push(Line::styled(
-        "    Finished `test` profile [unoptimized + debuginfo] in 0.85s",
-        palette.muted(),
-    ));
-    body_lines.push(Line::styled(
-        "     Running unittests src/lib.rs (target/debug/deps/reader-d1838cf4023)",
-        palette.muted(),
-    ));
-    body_lines.push(Line::from(""));
-    body_lines.push(Line::styled("running 38 tests", palette.body()));
-
-    let test_cases = [
-        "test book::tests::test_load_epub ... ok",
-        "test storage::tests::test_deduplication ... ok",
-        "test pagination::tests::test_stable_anchors ... ok",
-        "test tui::tests::test_event_handling ... ok",
-        "test reader_view::tests::test_layout_bounds ... ok",
-        "test reader_input::tests::test_keybindings ... ok",
-        "test paths::tests::test_portable_paths ... ok",
-        "test atomic_file::tests::test_atomic_write ... ok",
-        "test discreet::tests::test_zero_leakage ... ok",
-        "test shelf::tests::test_reconciliation ... ok",
-        "test network::tests::test_bounded_downloads ... ok",
-        "test journal::tests::test_snapshot_recovery ... ok",
-        "test parser::tests::test_utf8_decoding ... ok",
-        "test render::tests::test_line_breaking ... ok",
-        "test search::tests::test_exact_matches ... ok",
-        "test session::tests::test_reading_recency ... ok",
-        "test format::tests::test_mobi_metadata ... ok",
-        "test config::tests::test_persistence ... ok",
-    ];
-
-    let target_height = usize::from(layout.body.height);
-    for tc in test_cases {
-        if body_lines.len() + 3 >= target_height {
-            break;
-        }
-        body_lines.push(Line::styled(format!("  {tc}"), palette.muted()));
-    }
-
-    if body_lines.len() + 2 <= target_height {
-        body_lines.push(Line::from(""));
-        body_lines.push(Line::styled(
-            "test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
-            palette.accent(),
-        ));
-    }
-    if body_lines.len() < target_height {
-        body_lines.push(Line::styled(
-            "  [Tool execution completed successfully · exit code 0]",
-            palette.muted(),
-        ));
-    }
-    body_lines.truncate(target_height);
-    frame.render_widget(Paragraph::new(body_lines), layout.body);
-
-    let prompt_spans = vec![
-        Span::styled(format!("{} ", agent_symbol("❯", ">")), palette.muted()),
-        Span::styled("continue_", palette.muted()),
-    ];
-
-    let footer_lines = if layout.mode == AgentViewMode::Full && layout.footer.height >= 3 {
-        vec![
-            Line::styled(
-                agent_symbol("─", "-").repeat(usize::from(width)),
-                palette.muted(),
-            ),
-            split_row_line(
-                vec![
-                    Span::styled("activity: ", palette.muted()),
-                    Span::styled("cargo-test ✓ · exit code 0", palette.accent()),
-                ],
-                vec![Span::styled("38 passed · output folded", palette.muted())],
-                width,
-            ),
-            split_row_line(
-                prompt_spans,
-                vec![Span::styled("ready", palette.muted())],
-                width,
-            ),
-        ]
-    } else {
-        match layout.footer.height {
-            0 => Vec::new(),
-            1 => vec![Line::from(prompt_spans)],
-            _ => vec![
-                Line::from(prompt_spans),
-                Line::styled("  cargo-test ✓ · 38 passed", palette.muted()),
-            ],
-        }
-    };
-    frame.render_widget(Paragraph::new(footer_lines), layout.footer);
 }
 
 fn truncate_width(text: &str, width: usize) -> String {
@@ -1503,6 +1531,7 @@ mod tests {
                     depth: 0,
                     target: crate::book::TextPosition::new(0, 0),
                 }],
+                text_layout: Vec::new(),
                 contents_source: ContentsSource::Generated,
             },
             "book".into(),
@@ -1553,6 +1582,7 @@ mod tests {
                         target: crate::book::TextPosition::new(1, 0),
                     },
                 ],
+                text_layout: Vec::new(),
                 contents_source: ContentsSource::Document,
             },
             "pdf".into(),
@@ -1705,9 +1735,9 @@ mod tests {
 
             if is_full {
                 // Top Banner & Scheme A context
-                assert!(screen.contains("workspace: Reader-cli"));
+                assert!(screen.contains("workspace: work-proj"));
                 assert!(screen.contains("session: local"));
-                assert!(screen.contains("mode: Agent Terminal Reading"));
+                assert!(screen.contains("mode: review"));
                 assert!(screen.contains("file: context.txt"));
                 assert!(screen.contains("Context initialized"));
                 assert!(screen.contains("activity: init ✓   read ✓   render ✓"));
@@ -1729,43 +1759,83 @@ mod tests {
     }
 
     #[test]
-    fn high_terminal_mode_populates_full_agent_lines_without_empty_space() {
-        // High full terminal (120x45)
-        let mut s = state();
-        s.resize(120, 45);
-        s.update(crate::reader_state::ReaderAction::ToggleDiscreet);
-        let layout = AgentLayout::new(s.viewport, s.config.text_width);
-        assert_eq!(layout.header.height, 25);
-        let mut terminal = Terminal::new(TestBackend::new(120, 45)).unwrap();
-        terminal.draw(|f| draw(f, &s)).unwrap();
-        let screen = format!("{}", terminal.backend());
+    fn agent_fold_changes_only_the_response_in_tall_terminals() {
+        use crate::reader_state::ReaderAction;
 
-        // Header has 25 lines full of realistic Agent trace steps
-        assert!(screen.contains("workspace: Reader-cli"));
-        assert!(screen.contains("inspect context"));
-        assert!(screen.contains("cargo clippy --workspace --all-targets -- -D warnings"));
-        assert!(screen.contains(r#"read_file path="src/discreet.rs""#));
-        assert!(screen.contains(r#"read_file path="src/reader_view.rs""#));
-        assert!(screen.contains(r#"read_file path="src/pagination.rs""#));
-        assert!(screen.contains(r#"read_file path="src/book.rs""#));
-        assert!(screen.contains("Read(local chunk)"));
-        assert!(screen.contains("Loaded source range"));
-        assert!(screen.contains("Context updated · Waiting for continuation"));
+        for (width, height, text_width, agent_lines) in [
+            (84, 110, None, None),
+            (44, 96, None, None),
+            (44, 96, Some(32), Some(18)),
+        ] {
+            let mut s = state();
+            s.document.sections[0].text = "测试正文 SECRET_BODY\n".repeat(150);
+            s.document.title = "SECRET_TITLE".into();
+            s.document.path = "C:/SECRET_PATH/Reader-cli/book.txt".into();
+            s.resize(width, height);
+            s.update(ReaderAction::ToggleDiscreet);
+            s.update(ReaderAction::SetAgentLines(agent_lines));
+            s.config.text_width = text_width;
+            s.resize(width, height);
+            s.update(ReaderAction::NextScreen);
+            let position = s.position;
+            let layout = AgentLayout::with_options(s.viewport, text_width, agent_lines);
+            let reading_area = layout.reading_body(s.agent.density, &s.config);
+            if agent_lines.is_none() {
+                assert_eq!(layout.net_text_height(), 12);
+            }
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let before = terminal.draw(|f| draw(f, &s)).unwrap().buffer.clone();
+            let screen = format!("{}", terminal.backend());
+            assert!(screen.contains("workspace: work-proj"));
+            assert!(screen.contains("Thinking"));
+            assert!(screen.contains("read_file path="));
+            assert!(screen.contains("run_command"));
+            assert!(screen.contains("configuration loading."));
+            assert!(screen.contains("SECRET_BODY"));
+            assert!(!screen.to_lowercase().contains("reader-cli"));
+            for y in layout.header.y..layout.header.bottom() {
+                assert!(
+                    (layout.header.x..layout.header.right()).any(|x| before
+                        .cell((x, y))
+                        .unwrap()
+                        .symbol()
+                        != " "),
+                    "empty activity row {y}"
+                );
+            }
+            s.update(ReaderAction::ToggleHidden);
+            terminal.draw(|f| draw(f, &s)).unwrap();
+            let folded = terminal.backend().buffer();
+            for y in layout.body.y..layout.body.bottom() {
+                assert!(
+                    (layout.body.x..layout.body.right()).any(|x| folded
+                        .cell((x, y))
+                        .unwrap()
+                        .symbol()
+                        != " "),
+                    "empty folded response row {y}"
+                );
+            }
+            for y in 0..height {
+                for x in 0..width {
+                    let cell = (x, y).into();
+                    if !layout.body.contains(cell) && !reading_area.contains(cell) {
+                        assert_eq!(before.cell((x, y)), folded.cell((x, y)), "{x}, {y}");
+                    }
+                }
+            }
+            let screen = format!("{}", terminal.backend());
+            assert!(screen.contains("Output folded"));
+            assert!(screen.contains("Compiling work-proj"));
+            assert!(screen.contains("test config::defaults ... ok"));
+            assert!(!screen.contains("SECRET"));
+            assert!(!screen.to_lowercase().contains("reader-cli"));
 
-        // High compact terminal (60x40) with custom agent lines = 18
-        s.resize(60, 40);
-        s.update(crate::reader_state::ReaderAction::SetAgentLines(Some(18)));
-        let compact_layout =
-            AgentLayout::with_options(s.viewport, s.config.text_width, s.config.agent_lines);
-        assert_eq!(compact_layout.header.height, 18);
-        let mut terminal_compact = Terminal::new(TestBackend::new(60, 40)).unwrap();
-        terminal_compact.draw(|f| draw(f, &s)).unwrap();
-        let compact_screen = format!("{}", terminal_compact.backend());
-        assert!(compact_screen.contains("inspect context"));
-        assert!(compact_screen.contains(r#"read_file path="src/discreet.rs""#));
-        assert!(compact_screen.contains(r#"read_file path="src/reader_view.rs""#));
-        assert!(compact_screen.contains("Read(local chunk)"));
-        assert!(compact_screen.contains("Loaded source range"));
+            s.update(ReaderAction::ToggleHidden);
+            let restored = terminal.draw(|f| draw(f, &s)).unwrap();
+            assert_eq!(s.position, position);
+            assert_eq!(&before, restored.buffer);
+        }
     }
 
     #[test]
@@ -1776,7 +1846,8 @@ mod tests {
         s.update(crate::reader_state::ReaderAction::ToggleDiscreet);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| draw(f, &s)).unwrap();
-        let area = AgentLayout::new(s.viewport, s.config.text_width).body;
+        let layout = AgentLayout::new(s.viewport, s.config.text_width);
+        let area = layout.reading_body(s.agent.density, &s.config);
         let buffer = terminal.backend().buffer();
         // Comfortable mode (default): Assistant banner on row 0, content starts row 1
         // Row 1: 2-space original indent puts 'i' at area.x + 2
@@ -1792,11 +1863,113 @@ mod tests {
         s.update(crate::reader_state::ReaderAction::ToggleDensity);
         terminal.draw(|f| draw(f, &s)).unwrap();
         let inspect_buf = terminal.backend().buffer();
+        let area = layout.reading_body(s.agent.density, &s.config);
         // Line number 1 is "    1 │ " (7 columns) followed by 2 spaces indent, 'i' is at area.x + 7 + 2 = 9
         assert_eq!(
             inspect_buf.cell((area.x + 9, area.y + 1)).unwrap().symbol(),
             "i"
         );
+    }
+
+    #[test]
+    fn both_views_align_prose_and_limit_bold_to_source_emphasis() {
+        use crate::book::SectionTextLayout;
+        use crate::reader_state::ReaderAction;
+
+        for width in [48, 80, 120] {
+            for agent in [false, true] {
+                let mut s = state();
+                s.document.sections[0].text = "标题\n自由重在选择。".into();
+                s.document.text_layout = vec![SectionTextLayout {
+                    blocks: vec![(0..2, TextBlock::Heading), (3..10, TextBlock::Prose)],
+                    emphasis: vec![(7..9, true)],
+                    ..Default::default()
+                }];
+                s.resize(width, 24);
+                if agent {
+                    s.update(ReaderAction::ToggleDiscreet);
+                }
+                let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                let frame = terminal.draw(|f| draw(f, &s)).unwrap();
+                let x = if agent {
+                    3
+                } else {
+                    (width - (width - 2).min(60)) / 2
+                };
+                let y = if agent {
+                    AgentLayout::new(s.viewport, None).body.y + 1
+                } else {
+                    1
+                };
+                let heading = frame.buffer.cell((x, y)).unwrap();
+                assert_eq!(heading.symbol(), "标");
+                assert!(heading.modifier.contains(Modifier::BOLD));
+                assert_eq!(frame.buffer.cell((x, y + 1)).unwrap().symbol(), " ");
+                let prose = frame.buffer.cell((x, y + 2)).unwrap();
+                assert_eq!(prose.symbol(), "自");
+                assert!(!prose.modifier.contains(Modifier::BOLD));
+                let emphasis = frame.buffer.cell((x + 8, y + 2)).unwrap();
+                assert_eq!(emphasis.symbol(), "选");
+                assert!(emphasis.modifier.contains(Modifier::BOLD));
+            }
+        }
+    }
+
+    #[test]
+    fn agent_layout_command_sets_padding_and_gaps_without_consuming_source_lines() {
+        use crate::reader_state::{ReaderAction, ReaderEffect};
+
+        let mut s = state();
+        s.document.sections[0].text = "甲\n乙\n丙\n丁\n戊\n己\n庚\n辛".into();
+        s.document.text_layout = vec![crate::book::SectionTextLayout {
+            blocks: (0..8)
+                .map(|n| (n * 2..n * 2 + 1, TextBlock::Prose))
+                .collect(),
+            ..Default::default()
+        }];
+        s.resize(80, 24);
+        s.update(ReaderAction::ToggleDiscreet);
+        s.update(ReaderAction::SetAgentTypography(
+            crate::config::AgentTypography {
+                margin: 0,
+                paragraph_gap: 0,
+            },
+        ));
+        s.update(ReaderAction::OpenCommand);
+        for c in "layout auto".chars() {
+            s.update(ReaderAction::Input(c));
+        }
+        assert_eq!(
+            s.update(ReaderAction::Confirm),
+            vec![ReaderEffect::SaveConfig]
+        );
+        assert_eq!(s.position, TextPosition::new(0, 0));
+        assert_eq!(s.physical_row_range(), (1, 4, 8));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, &s)).unwrap();
+        let area = AgentLayout::new(s.viewport, s.config.text_width)
+            .reading_body(s.agent.density, &s.config);
+        let buffer = terminal.backend().buffer();
+        let x = area.x;
+        assert_eq!(buffer.cell((x, area.y + 1)).unwrap().symbol(), "甲");
+        assert_eq!(buffer.cell((x, area.y + 2)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((x, area.y + 3)).unwrap().symbol(), "乙");
+        assert_eq!(s.reading_screen().unwrap().text_chars, 4);
+
+        s.update(ReaderAction::NextScreen);
+        assert_eq!(s.position, TextPosition::new(0, 8));
+        s.resize(24, 18);
+        assert_eq!(s.position, TextPosition::new(0, 8));
+        assert_eq!(
+            AgentLayout::new(s.viewport, None)
+                .reading_body(s.agent.density, &s.config)
+                .width,
+            20
+        );
+        s.update(ReaderAction::ToggleHidden);
+        s.update(ReaderAction::ToggleHidden);
+        assert_eq!(s.position, TextPosition::new(0, 8));
     }
 
     #[test]
@@ -1822,11 +1995,7 @@ mod tests {
             assert!(!screen.contains("book.txt"));
             assert!(!screen.contains("TypeError"));
             if w > 30 {
-                assert!(
-                    screen.contains("output folded")
-                        || screen.contains("Output folded")
-                        || screen.contains("run_command")
-                );
+                assert!(screen.contains("Output folded"));
             }
         }
     }

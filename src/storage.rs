@@ -940,6 +940,7 @@ mod tests {
                 depth: 0,
                 target: TextPosition::new(0, 0),
             }],
+            text_layout: Vec::new(),
             contents_source: crate::book::ContentsSource::Generated,
         }
     }

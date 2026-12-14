@@ -4,7 +4,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::config::ReaderConfig;
-use crate::reading_data::{ReadingDataStore, SessionCheckpoint};
+use crate::reading_data::{PageTurn, ReadingDataStore, SessionCheckpoint};
 use crate::storage::{Bookmark, Progress, Store};
 
 pub(crate) enum WriteCommand {
@@ -16,6 +16,7 @@ pub(crate) enum WriteCommand {
     },
     Delete(String),
     Session(SessionCheckpoint),
+    PageTurn(PageTurn),
     Finish {
         progress: Progress,
         config: ReaderConfig,
@@ -259,6 +260,12 @@ fn execute(
                 receipt.error = true;
             }
         },
+        WriteCommand::PageTurn(turn) => {
+            if data.append_page_turn(&turn).is_err() {
+                receipt.text = "Page turn save failed";
+                receipt.error = true;
+            }
+        }
         WriteCommand::Add { label, progress } => {
             let previous = store.clone();
             let result = store

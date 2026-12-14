@@ -17,7 +17,7 @@ pub struct Cli {
     #[arg(short = 'a', long = "agent", visible_alias = "discreet", global = true)]
     pub agent: bool,
 
-    /// Number of simulated agent session rows to render in Agent Terminal mode.
+    /// Number of rows reserved for activity in Agent Terminal mode.
     #[arg(long = "agent-lines", visible_alias = "discreet-lines", global = true)]
     pub agent_lines: Option<u16>,
 

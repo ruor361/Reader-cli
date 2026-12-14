@@ -1721,6 +1721,7 @@ mod tests {
                 depth: 0,
                 target: crate::book::TextPosition::new(0, 0),
             }],
+            text_layout: Vec::new(),
             contents_source: crate::book::ContentsSource::Generated,
         };
         let mut store = Store::open(dir.path().join("library.json")).unwrap();
@@ -1809,6 +1810,7 @@ mod tests {
                 depth: 0,
                 target: crate::book::TextPosition::new(0, 0),
             }],
+            text_layout: Vec::new(),
             contents_source: crate::book::ContentsSource::Generated,
         };
         let mut store = Store::open(dir.path().join("library.json")).unwrap();
@@ -1963,6 +1965,7 @@ mod tests {
                 depth: 0,
                 target: crate::book::TextPosition::new(0, 0),
             }],
+            text_layout: Vec::new(),
             contents_source: crate::book::ContentsSource::Generated,
         };
         let mut store = Store::open(dir.path().join("library.json")).unwrap();
@@ -2225,6 +2228,7 @@ mod tests {
                 text: "content".into(),
             }],
             contents: vec![],
+            text_layout: Vec::new(),
             contents_source: crate::book::ContentsSource::Generated,
         };
         let mut store = Store::open(dir.path().join("library.json")).unwrap();

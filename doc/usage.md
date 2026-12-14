@@ -56,6 +56,9 @@ requests removal of the book file, subject to the managed-folder checks in
 | --- | --- |
 | `j` / `Down` / `Space` / `PageDown` | Next screen |
 | `k` / `Up` / `PageUp` | Previous screen |
+| `a` | Start or pause auto reading |
+| `=` / `+` | Speed up auto reading |
+| `-` | Slow down auto reading |
 | `g` | Go to a percentage |
 | `Home` | Go to the beginning |
 | `End` / `G` | Go to the end |
@@ -80,6 +83,25 @@ A screen is the text visible at the current terminal size. Saved progress and
 bookmarks use section-relative Unicode character positions, so resizing the
 terminal or changing the text width does not change the saved location.
 
+Press `a` in either reading mode to start or pause auto reading. The default
+interval is 30 seconds per screen. Press `=` or `+` to shorten the interval by
+5 seconds, or `-` to lengthen it by 5 seconds. The interval ranges from 5 to 120
+seconds per screen and is saved as `auto_read_seconds` in `configuration.json`.
+The first three automatic turns after each start show the seconds remaining.
+After the third turn, the footer shows the configured interval.
+The timer restarts after a speed change, manual page turn, or resize. Auto reading
+waits while a dialog or command prompt is open or the output is folded, and stops
+after the final screen.
+
+Full-screen turns record the previous screen's visible time in milliseconds,
+new text size, source positions, and turn direction under `sync/page-turns/`.
+Records distinguish manual and automatic turns and include the configured
+interval when auto reading is active. `text_chars` counts non-whitespace Unicode
+characters and excludes the repeated context line. Time spent in dialogs,
+the Agent prompt, or folded output is excluded. Scrolling by lines and jumping
+to a location start a fresh measurement if they change the displayed text.
+The records stay on this device.
+
 Searching (`/`) highlights matches in the reading view using terminal semantic
 colors, distinguishing the current active match (bold reversed style) from
 secondary matches on the same screen (accented and underlined). Full Unicode
@@ -88,11 +110,37 @@ Pressing `S` opens an overlay modal listing all search matches with index,
 section title, and surrounding context preview; navigate with `j`/`k`/arrows
 and press `Enter` to jump directly to any match.
 
-Press `[` / `]` to narrow or widen the reading text width by 2 columns, or `\`
-to restore automatic terminal-width layout. Adjustments take effect immediately
-and persist to `configuration.json` while maintaining exact reading position.
-If the terminal window is narrower than configured `text_width`, content width
-is automatically constrained to the available viewport columns.
+Press `[` / `]` to narrow or widen the reading text width by two terminal
+columns, or `\` to restore the automatic maximum of 60 columns (30 full-width
+Chinese characters). Ordinary reading centers the text column. Agent Terminal
+aligns prose to the left with a default three-column inset. Both views shrink
+the text column to fit smaller windows. Width changes take effect immediately,
+keep the current source position visible, and save the override as `text_width`
+in `configuration.json`.
+
+### Paragraph layout
+
+Both modes recognize EPUB paragraphs and preserve explicit line breaks. Titles
+are bold, quotations and list items have distinct insets, and inline emphasis
+follows the EPUB markup. XHTML source formatting newlines within prose flow with
+the surrounding text. Plain text and PDFs use the blank lines in the extracted
+text to identify natural paragraphs.
+
+The default `paragraph_style` is `"spacing"`. Set `paragraph_spacing` to a value
+from 0 to 2 to control the minimum gap in the ordinary reader. Agent mode uses
+its existing `agent_typography.paragraph_gap` setting. Both gaps default to one
+row. Set `paragraph_style` to `"indent"` in `configuration.json` to indent the
+first line of prose by four terminal columns (two full-width Chinese
+characters) in both modes. Authored blank lines and indentation remain visible.
+
+```json
+{
+  "text_width": null,
+  "paragraph_style": "spacing",
+  "paragraph_spacing": 1,
+  "agent_typography": { "margin": 3, "paragraph_gap": 1 }
+}
+```
 
 Press `i` to toggle immersive mode, hiding the top status bar and bottom HUD
 so the entire screen height is dedicated to reading text. Search, table of
@@ -115,15 +163,50 @@ to the bookmark, press `d` to delete the selected bookmark, or `Esc` to close.
 ## Agent Terminal Mode (current implementation)
 
 Press `p` to toggle Agent Terminal view (or launch directly via `reader -a / --agent <FILE>`).
+When Agent Terminal Mode is enabled in your configuration, `reader` without
+arguments resumes the most recently opened book. `reader --agent` explicitly
+starts in Agent mode, and `reader shelf` opens the book picker.
 
 In Agent Terminal mode:
-- **High-terminal adaptation**: The header dynamically allocates realistic coding-agent context steps (AST code review, analyzer progress, clippy commands, compiler checks, UAX#14 engine, module scans, and tool traces) based on viewport height, completely eliminating awkward blank space or fixed 4-row truncation in tall terminals.
-- **Customizable simulated rows**:
-  - CLI: `reader --agent-lines <N> <FILE>` (or `--discreet-lines <N>`) to override the simulated header line count.
-  - Interactive: Type `:lines <N>` to adjust simulated rows dynamically, or `:lines auto` to return to automatic viewport height adaptation.
+- The session displays a simulated transcript for the `work-proj` workspace, with tool results that wrap to fit the terminal. The current local read appears directly above the response.
+- **Customizable activity area**:
+  - CLI: `reader --agent-lines <N> <FILE>` (or `--discreet-lines <N>`) reserves a specific number of rows above the response.
+  - Interactive: Type `:lines <N>` to adjust the activity area, or `:lines auto` to size it from the terminal height.
   - Persistent: Save `agent_lines` in `configuration.json`.
-- **Zero-leakage folding**: Press `F12` to fold visible book text into a neutral session paused state; press again to restore.
+- Press `F12` to show simulated command output in the response area. The session banner, activity, and footer keep their positions. Press `F12` again to restore the exact reading position.
 - **Controls**: `j`/`k` scroll 2 lines, `Space`/`PageDown` screen forward with visual overlap, `b` saves checkpoint, `v` toggles density (`Comfortable` / `Inspect`), `:` opens command prompt (`:density`, `:lines`, `:checkpoint`, `:fold`, `:normal`, `:help`, `:quit`).
+
+### Read typography
+
+From the Windows workspace, `Start-Reader.ps1` opens the **Reader Chinese
+Reading** profile when installed and resumes the most recently opened book in
+Agent mode. Use `Start-Reader.ps1 -Shelf` for the book picker or `Start-Reader.ps1
+-Network` for the network shelf.
+
+In Agent Terminal Mode, enter `:layout 3 1` to inset prose by three columns from
+the left and keep a minimum one-row gap in spacing mode. This margin also
+reserves room on the right when the text column fills a narrow window. Margin
+ranges from 0 to 12 columns and shrinks when space is limited. The paragraph gap
+ranges from 0 to 2 rows. Typing `:layout auto` restores the defaults of three
+columns and one row. Both settings are saved under `agent_typography` in
+`configuration.json`.
+
+The terminal profile controls the font face, point size, and physical spacing
+between cells. In Windows Terminal, start with this `font` configuration for a
+Chinese reading profile. `NSimSun` is the fixed-width variant of SimSun.
+See [Windows Terminal appearance settings](https://learn.microsoft.com/windows/terminal/customize-settings/profile-appearance)
+and the [cell sizing settings](https://github.com/microsoft/terminal/discussions/15406).
+
+```json
+{
+  "font": {
+    "face": "NSimSun",
+    "size": 14,
+    "cellWidth": "54%",
+    "cellHeight": "145%"
+  }
+}
+```
 
 ## Shelf controls
 
@@ -180,6 +263,7 @@ Default paths are resolved in `src/paths.rs`:
 | `sync/manifest.json` | Reading-journal schema version |
 | `sync/reading-events/<book-id>/<event-id>.json` | Reading-session records |
 | `sync/bookmark-ops/<book-id>/<operation-id>.json` | Bookmark add/delete operations |
+| `sync/page-turns/<event-id>.json` | Local per-screen timing and text size |
 
 Common settings (a partial example; omitted fields use defaults):
 
@@ -193,8 +277,8 @@ Common settings (a partial example; omitted fields use defaults):
 }
 ```
 
-Set `text_width` to a terminal column width to center a narrower reading area,
-or leave it `null` to use the available width. Colors inherit the terminal's
+Set `text_width` to a maximum text width in terminal columns, or leave it
+`null` for the default maximum of 60 columns. Colors inherit the terminal's
 foreground, background, and ANSI palette. Use `refresh <directory>` to configure
 the bookshelf rather than leaving `bookshelf_dir` at `null`.
 

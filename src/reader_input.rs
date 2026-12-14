@@ -7,6 +7,8 @@ use crate::ui::{command_for, KeyBinding, KeyChord};
 pub(crate) enum ReadingCommand {
     PreviousScreen,
     NextScreen,
+    ToggleAutoRead,
+    AdjustAutoReadSeconds(i16),
     GoToPercent,
     Contents,
     Search,
@@ -46,6 +48,39 @@ const NEXT_KEYS: &[KeyChord] = &[
     KeyChord::plain(KeyCode::Char(' ')),
     KeyChord::plain(KeyCode::PageDown),
 ];
+const AUTO_READ_BINDING: KeyBinding<ReadingCommand> = KeyBinding {
+    command: ReadingCommand::ToggleAutoRead,
+    chords: &[KeyChord::plain(KeyCode::Char('a'))],
+    keys: "a",
+    hud_keys: "a",
+    label: "Start or pause auto reading",
+    short_label: "Auto read",
+    show_in_hud: false,
+    hud_priority: 2,
+};
+const FASTER_AUTO_READ_BINDING: KeyBinding<ReadingCommand> = KeyBinding {
+    command: ReadingCommand::AdjustAutoReadSeconds(-5),
+    chords: &[
+        KeyChord::plain(KeyCode::Char('=')),
+        KeyChord::plain(KeyCode::Char('+')),
+    ],
+    keys: "= / +",
+    hud_keys: "=",
+    label: "Speed up auto reading by 5 s per screen",
+    short_label: "Faster",
+    show_in_hud: false,
+    hud_priority: 2,
+};
+const SLOWER_AUTO_READ_BINDING: KeyBinding<ReadingCommand> = KeyBinding {
+    command: ReadingCommand::AdjustAutoReadSeconds(5),
+    chords: &[KeyChord::plain(KeyCode::Char('-'))],
+    keys: "-",
+    hud_keys: "-",
+    label: "Slow down auto reading by 5 s per screen",
+    short_label: "Slower",
+    show_in_hud: false,
+    hud_priority: 2,
+};
 const GOTO_KEYS: &[KeyChord] = &[KeyChord::plain(KeyCode::Char('g'))];
 const CONTENTS_KEYS: &[KeyChord] = &[KeyChord::plain(KeyCode::Char('t'))];
 const SEARCH_KEYS: &[KeyChord] = &[KeyChord::plain(KeyCode::Char('/'))];
@@ -96,6 +131,9 @@ pub(crate) const READING_BINDINGS: &[KeyBinding<ReadingCommand>] = &[
         show_in_hud: true,
         hud_priority: 0,
     },
+    AUTO_READ_BINDING,
+    FASTER_AUTO_READ_BINDING,
+    SLOWER_AUTO_READ_BINDING,
     KeyBinding {
         command: ReadingCommand::GoToPercent,
         chords: GOTO_KEYS,
@@ -368,6 +406,9 @@ pub(crate) const DISCREET_BINDINGS: &[KeyBinding<ReadingCommand>] = &[
         show_in_hud: true,
         hud_priority: 0,
     },
+    AUTO_READ_BINDING,
+    FASTER_AUTO_READ_BINDING,
+    SLOWER_AUTO_READ_BINDING,
     KeyBinding {
         command: ReadingCommand::Bookmark,
         chords: BOOKMARK_KEYS,
@@ -508,6 +549,10 @@ pub(crate) const LOCAL_COMMANDS: &[(&str, ReaderAction)] = &[
     ("checkpoint", ReaderAction::AddBookmark),
     ("density", ReaderAction::ToggleDensity),
     ("lines", ReaderAction::SetAgentLines(None)),
+    (
+        "layout",
+        ReaderAction::SetAgentTypography(crate::config::AgentTypography::DEFAULT),
+    ),
     ("fold", ReaderAction::ToggleHidden),
     ("normal", ReaderAction::ToggleDiscreet),
     ("theme", ReaderAction::CycleTheme),
@@ -602,6 +647,8 @@ fn command_action(command: ReadingCommand) -> ReaderAction {
         ReadingCommand::Commands => ReaderAction::OpenCommand,
         ReadingCommand::PreviousScreen => ReaderAction::PreviousScreen,
         ReadingCommand::NextScreen => ReaderAction::NextScreen,
+        ReadingCommand::ToggleAutoRead => ReaderAction::ToggleAutoRead,
+        ReadingCommand::AdjustAutoReadSeconds(delta) => ReaderAction::AdjustAutoReadSeconds(delta),
         ReadingCommand::GoToPercent => ReaderAction::OpenPercent,
         ReadingCommand::Contents => ReaderAction::OpenContents,
         ReadingCommand::Search => ReaderAction::OpenSearch,
@@ -697,6 +744,7 @@ mod tests {
                     depth: 0,
                     target: crate::book::TextPosition::new(0, 0),
                 }],
+                text_layout: Vec::new(),
                 contents_source: crate::book::ContentsSource::Generated,
             },
             "book".into(),
@@ -716,8 +764,35 @@ mod tests {
     }
 
     #[test]
+    fn auto_read_speed_keys_work_in_both_reading_modes() {
+        let mut state = state();
+        for discreet_mode in [false, true] {
+            state.config.discreet_mode = discreet_mode;
+            for (code, modifiers, delta) in [
+                (KeyCode::Char('='), KeyModifiers::NONE, -5),
+                (KeyCode::Char('='), KeyModifiers::SHIFT, -5),
+                (KeyCode::Char('+'), KeyModifiers::NONE, -5),
+                (KeyCode::Char('+'), KeyModifiers::SHIFT, -5),
+                (KeyCode::Char('-'), KeyModifiers::NONE, 5),
+            ] {
+                assert_eq!(
+                    action_for_key(KeyEvent::new(code, modifiers), &state),
+                    ReaderAction::AdjustAutoReadSeconds(delta)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bindings_drive_reader_actions() {
         let state = state();
+        assert_eq!(
+            action_for_key(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                &state
+            ),
+            ReaderAction::ToggleAutoRead
+        );
         assert_eq!(
             action_for_key(
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
@@ -810,6 +885,7 @@ mod tests {
         for (code, expected) in [
             (KeyCode::Char('j'), ReaderAction::ScrollLines(2)),
             (KeyCode::Char('k'), ReaderAction::ScrollLines(-2)),
+            (KeyCode::Char('a'), ReaderAction::ToggleAutoRead),
             (KeyCode::Char('b'), ReaderAction::AddBookmark),
             (KeyCode::Char('p'), ReaderAction::ToggleDiscreet),
             (KeyCode::Char('q'), ReaderAction::Exit),

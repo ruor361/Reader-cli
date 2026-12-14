@@ -2,7 +2,10 @@ use unicode_linebreak::linebreaks;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::book::{ContentMetrics, Section, TextPosition};
+use crate::book::{
+    BookDocument, ContentMetrics, Section, SectionTextLayout, TextBlock, TextPosition,
+};
+use crate::config::ParagraphStyle;
 
 /// UAX #14 换行算法所采用的 Unicode 版本 (major, minor, patch)
 pub const UNICODE_VERSION: (u8, u8, u8) = unicode_linebreak::UNICODE_VERSION;
@@ -35,6 +38,20 @@ pub struct AnchoredLine {
     pub end_char: usize,
     #[serde(default)]
     pub char_offsets: Vec<usize>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) indent: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) gap_before: usize,
+    #[serde(default, skip_serializing_if = "is_prose")]
+    pub(crate) block: TextBlock,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_prose(block: &TextBlock) -> bool {
+    *block == TextBlock::Prose
 }
 
 impl AnchoredLine {
@@ -44,12 +61,13 @@ impl AnchoredLine {
             start_char,
             end_char,
             char_offsets,
+            ..Self::default()
         }
     }
 
     /// 该行显示文本在终端中的列宽
     pub fn width(&self) -> usize {
-        self.text.width()
+        self.indent + self.text.width()
     }
 
     /// 由显示字符索引映射到原文 Unicode 字符偏移
@@ -149,8 +167,8 @@ pub(crate) fn paginate_discreet(
     )
 }
 
-/// 纯粹阅读模式在宽屏下的默认舒适黄金行宽（约 38~39 个汉字）
-pub const DEFAULT_COMFORT_WIDTH: usize = 78;
+/// Default reading measure of 30 full-width CJK characters.
+pub const DEFAULT_COMFORT_WIDTH: usize = 60;
 
 pub fn resolved_content_width(width: u16, text_width: Option<u16>) -> usize {
     let available = usize::from(width.saturating_sub(2).max(1));
@@ -175,44 +193,89 @@ fn paginate_with_layout(
     natural_breaks: bool,
     page_overlap: bool,
 ) -> Vec<Page> {
+    paginate_lines(
+        sections,
+        content_height,
+        page_overlap,
+        None,
+        |_, section| wrap_text_with_layout(&section.text, content_width, natural_breaks),
+    )
+}
+
+pub(crate) fn paginate_document(
+    document: &BookDocument,
+    width: u16,
+    height: u16,
+    config: &crate::config::ReaderConfig,
+    position: TextPosition,
+) -> Vec<Page> {
+    let width = resolved_content_width(width, config.text_width);
+    paginate_lines(
+        &document.sections,
+        usize::from(height.max(1)),
+        config.page_overlap,
+        Some(position),
+        |index, section| {
+            layout_section(
+                &section.text,
+                document.text_layout.get(index),
+                width,
+                config.natural_breaks,
+                config.paragraph_style,
+                usize::from(config.paragraph_spacing),
+            )
+        },
+    )
+}
+
+pub(crate) fn lines_fitting<'a>(
+    lines: impl Iterator<Item = &'a AnchoredLine>,
+    height: usize,
+) -> usize {
+    let mut rows = 0;
+    lines
+        .enumerate()
+        .take_while(|(index, line)| {
+            rows += 1 + if *index == 0 { 0 } else { line.gap_before };
+            rows <= height
+        })
+        .count()
+}
+
+fn paginate_lines(
+    sections: &[Section],
+    content_height: usize,
+    page_overlap: bool,
+    position: Option<TextPosition>,
+    wrap: impl Fn(usize, &Section) -> Vec<AnchoredLine>,
+) -> Vec<Page> {
     let mut pages = Vec::new();
     let effective_overlap = page_overlap && content_height >= 4;
 
     for (section_index, section) in sections.iter().enumerate() {
-        let wrapped = wrap_text_with_layout(&section.text, content_width, natural_breaks);
-        if wrapped.is_empty() {
-            continue;
-        }
-
+        let wrapped = wrap(section_index, section);
+        // Keep the line containing the saved position at the top of new content after reflow.
+        let pinned_line = position
+            .filter(|position| position.section_index == section_index)
+            .map(|position| {
+                wrapped
+                    .partition_point(|line| line.start_char <= position.char_offset)
+                    .saturating_sub(1)
+            });
         let mut start_idx = 0;
-        let mut is_first_page = true;
-
         while start_idx < wrapped.len() {
-            let (chunk, overlap_lines, new_start_char) = if is_first_page || !effective_overlap {
-                let end_idx = (start_idx + content_height).min(wrapped.len());
-                let slice = &wrapped[start_idx..end_idx];
-                let first_char = slice.first().map(|line| line.start_char).unwrap_or(0);
-                start_idx = end_idx;
-                is_first_page = false;
-                (slice.to_vec(), 0, first_char)
-            } else {
-                let prev_line = &wrapped[start_idx - 1];
-                let new_content_count = content_height.saturating_sub(1);
-                let end_idx = (start_idx + new_content_count).min(wrapped.len());
-                let new_slice = &wrapped[start_idx..end_idx];
-                let first_new_char = new_slice
-                    .first()
-                    .map(|line| line.start_char)
-                    .unwrap_or(prev_line.end_char);
-
-                let mut combined = Vec::with_capacity(1 + new_slice.len());
-                combined.push(prev_line.clone());
-                combined.extend_from_slice(new_slice);
-
-                start_idx = end_idx;
-                (combined, 1, first_new_char)
-            };
-
+            let new_start_char = wrapped[start_idx].start_char;
+            let overlap_lines = usize::from(
+                effective_overlap
+                    && start_idx > 0
+                    && wrapped[start_idx].gap_before + 2 <= content_height,
+            );
+            let first = start_idx - overlap_lines;
+            let end = pinned_line
+                .filter(|&line| line > start_idx)
+                .unwrap_or(wrapped.len());
+            start_idx = first + lines_fitting(wrapped[first..end].iter(), content_height);
+            let chunk = wrapped[first..start_idx].to_vec();
             let end_char = chunk
                 .last()
                 .map(|line| line.end_char)
@@ -297,229 +360,366 @@ pub(crate) fn wrap_text_with_layout(
 
     for raw_line in text.split('\n') {
         let raw_char_count = raw_line.chars().count();
-        if raw_line.is_empty() {
-            lines.push(AnchoredLine {
-                text: String::new(),
-                start_char: raw_start_char,
-                end_char: raw_start_char,
-                char_offsets: Vec::new(),
-            });
-            raw_start_char += 1;
-            continue;
+        wrap_source_line(
+            &mut lines,
+            raw_line,
+            raw_start_char,
+            width,
+            0,
+            natural_breaks,
+        );
+        raw_start_char += raw_char_count + 1;
+    }
+    lines
+}
+
+pub(crate) fn layout_section(
+    text: &str,
+    layout: Option<&SectionTextLayout>,
+    width: usize,
+    natural_breaks: bool,
+    paragraph_style: ParagraphStyle,
+    paragraph_spacing: usize,
+) -> Vec<AnchoredLine> {
+    // Preserve Unicode offsets when projecting XHTML source formatting into a soft space.
+    let display_text;
+    let mut blocks = layout
+        .into_iter()
+        .flat_map(|layout| &layout.blocks)
+        .peekable();
+    let mut explicit_gaps = layout
+        .into_iter()
+        .flat_map(|layout| &layout.extra_break_rows)
+        .peekable();
+    let text = match layout {
+        Some(layout) if !layout.soft_breaks.is_empty() => {
+            let mut breaks = layout.soft_breaks.iter().copied().peekable();
+            display_text = text
+                .chars()
+                .enumerate()
+                .map(|(offset, ch)| {
+                    if breaks.next_if_eq(&offset).is_some() {
+                        ' '
+                    } else {
+                        ch
+                    }
+                })
+                .collect::<String>();
+            &display_text
+        }
+        _ => text,
+    };
+
+    let mut lines = Vec::new();
+    let mut active_blocks = Vec::new();
+    let mut offset = 0;
+    let mut blank_rows = 0;
+    let mut has_text = false;
+    for raw_line in text.split('\n') {
+        let explicit_gap = explicit_gaps
+            .next_if(|&&(start, _)| start == offset)
+            .map_or(0, |&(_, gap)| gap);
+        active_blocks.retain(|block: &&(std::ops::Range<usize>, TextBlock)| block.0.end > offset);
+        while let Some(block) = blocks.next_if(|block| block.0.start <= offset) {
+            active_blocks.push(block);
         }
 
+        let first = lines.len();
+        let block = active_blocks
+            .iter()
+            .map(|block| block.1)
+            .max()
+            .unwrap_or_default();
+        let starts_block = active_blocks.iter().any(|block| block.0.start == offset);
+        let starts_paragraph = starts_block || blank_rows > 0 || !has_text;
+        let inset = match block {
+            TextBlock::Quote => 4,
+            TextBlock::ListItem => 2,
+            _ => 0,
+        }
+        .min(width.saturating_sub(8));
+        let first_indent = if starts_paragraph
+            && block == TextBlock::Prose
+            && paragraph_style == ParagraphStyle::Indent
+        {
+            let authored = raw_line.trim_start();
+            let existing = raw_line[..raw_line.len() - authored.len()].width();
+            4_usize
+                .saturating_sub(existing)
+                .min(width.saturating_sub(8))
+        } else {
+            0
+        };
+        let indent = wrap_source_line(
+            &mut lines,
+            raw_line,
+            offset,
+            width.saturating_sub(inset).max(1),
+            first_indent,
+            natural_breaks,
+        );
+        offset += raw_line.chars().count() + 1;
         if raw_line.trim().is_empty() {
-            lines.push(AnchoredLine {
-                text: String::new(),
-                start_char: raw_start_char,
-                end_char: raw_start_char + raw_char_count,
-                char_offsets: Vec::new(),
-            });
-            raw_start_char += raw_char_count + 1;
+            blank_rows += 1;
+            continue;
+        }
+        for line in &mut lines[first..] {
+            line.indent = inset;
+            line.block = block;
+        }
+        lines[first].indent += indent;
+        lines[first].gap_before = explicit_gap;
+        if has_text && starts_paragraph {
+            let gap = if paragraph_style == ParagraphStyle::Spacing {
+                paragraph_spacing
+            } else {
+                usize::from(block != TextBlock::Prose)
+            };
+            lines[first].gap_before = explicit_gap.max(gap.saturating_sub(blank_rows));
+        }
+        has_text = true;
+        blank_rows = 0;
+    }
+    // Cover hard line separators too, so adjacent non-overlap ranges reconstruct the section.
+    for index in 1..lines.len() {
+        lines[index - 1].end_char = lines[index].start_char;
+    }
+    lines
+}
+
+fn wrap_source_line(
+    lines: &mut Vec<AnchoredLine>,
+    raw_line: &str,
+    raw_start_char: usize,
+    width: usize,
+    first_indent: usize,
+    natural_breaks: bool,
+) -> usize {
+    if raw_line.trim().is_empty() {
+        lines.push(AnchoredLine::new(
+            String::new(),
+            raw_start_char,
+            raw_start_char + raw_line.chars().count(),
+            Vec::new(),
+        ));
+        return 0;
+    }
+    let first_line = lines.len();
+
+    let char_positions: Vec<(usize, char)> = raw_line.char_indices().collect();
+    let mut prev_byte = 0;
+    let mut char_pos_idx = 0;
+
+    struct Segment<'a> {
+        text: &'a str,
+        char_offsets: Vec<usize>,
+        width: usize,
+        start_char: usize,
+        end_char: usize,
+    }
+
+    let mut segments = Vec::new();
+    for (break_byte, _) in linebreaks(raw_line) {
+        if break_byte <= prev_byte {
+            continue;
+        }
+        let seg_str = &raw_line[prev_byte..break_byte];
+        let start_char_in_line = char_pos_idx;
+        let mut seg_offsets = Vec::new();
+        while char_pos_idx < char_positions.len() && char_positions[char_pos_idx].0 < break_byte {
+            seg_offsets.push(raw_start_char + char_pos_idx);
+            char_pos_idx += 1;
+        }
+        let end_char_in_line = char_pos_idx;
+        let seg_start_char = raw_start_char + start_char_in_line;
+        let seg_end_char = raw_start_char + end_char_in_line;
+
+        segments.push(Segment {
+            text: seg_str,
+            char_offsets: seg_offsets,
+            width: seg_str.width(),
+            start_char: seg_start_char,
+            end_char: seg_end_char,
+        });
+        prev_byte = break_byte;
+    }
+
+    let mut current_text = String::new();
+    let mut current_offsets: Vec<usize> = Vec::new();
+    let mut current_width = 0;
+    let mut current_start_char = 0;
+    let mut current_end_char = 0;
+
+    // Give a word that fits the regular measure room on the first line as well.
+    let indent = if segments
+        .first()
+        .is_some_and(|segment| segment.text.trim_end_matches(' ').width() <= width - first_indent)
+    {
+        first_indent
+    } else {
+        0
+    };
+    let mut line_width = width - indent;
+    for seg in segments {
+        let seg_trimmed = seg.text.trim_end_matches(' ');
+        let seg_trimmed_width = seg_trimmed.width();
+
+        // 如果连带空格都能完整放入当前行
+        if current_width + seg.width <= line_width {
+            if current_text.is_empty() {
+                current_start_char = seg.start_char;
+            }
+            current_text.push_str(seg.text);
+            current_offsets.extend(&seg.char_offsets);
+            current_width += seg.width;
+            current_end_char = seg.end_char;
+            // Only prefer legal UAX #14 boundaries near the right edge.
+            // Small windows keep the greedy layout to avoid very short lines.
+            if natural_breaks
+                && line_width >= 24
+                && current_width >= line_width - line_width / 8
+                && ends_at_pause(&current_text)
+            {
+                push_anchored_line(
+                    lines,
+                    &mut current_text,
+                    &mut current_offsets,
+                    &mut current_width,
+                    current_start_char,
+                    current_end_char,
+                );
+                line_width = width;
+            }
             continue;
         }
 
-        let char_positions: Vec<(usize, char)> = raw_line.char_indices().collect();
-        let mut prev_byte = 0;
-        let mut char_pos_idx = 0;
-
-        struct Segment<'a> {
-            text: &'a str,
-            char_offsets: Vec<usize>,
-            width: usize,
-            start_char: usize,
-            end_char: usize,
-        }
-
-        let mut segments = Vec::new();
-        for (break_byte, _) in linebreaks(raw_line) {
-            if break_byte <= prev_byte {
-                continue;
-            }
-            let seg_str = &raw_line[prev_byte..break_byte];
-            let start_char_in_line = char_pos_idx;
-            let mut seg_offsets = Vec::new();
-            while char_pos_idx < char_positions.len() && char_positions[char_pos_idx].0 < break_byte
-            {
-                seg_offsets.push(raw_start_char + char_pos_idx);
-                char_pos_idx += 1;
-            }
-            let end_char_in_line = char_pos_idx;
-            let seg_start_char = raw_start_char + start_char_in_line;
-            let seg_end_char = raw_start_char + end_char_in_line;
-
-            segments.push(Segment {
-                text: seg_str,
-                char_offsets: seg_offsets,
-                width: seg_str.width(),
-                start_char: seg_start_char,
-                end_char: seg_end_char,
-            });
-            prev_byte = break_byte;
-        }
-
-        let mut current_text = String::new();
-        let mut current_offsets: Vec<usize> = Vec::new();
-        let mut current_width = 0;
-        let mut current_start_char = 0;
-        let mut current_end_char = 0;
-
-        for seg in segments {
-            let seg_trimmed = seg.text.trim_end_matches(' ');
-            let seg_trimmed_width = seg_trimmed.width();
-
-            // 如果连带空格都能完整放入当前行
-            if current_width + seg.width <= width {
-                if current_text.is_empty() {
-                    current_start_char = seg.start_char;
-                }
-                current_text.push_str(seg.text);
-                current_offsets.extend(&seg.char_offsets);
-                current_width += seg.width;
-                current_end_char = seg.end_char;
-                // Only prefer legal UAX #14 boundaries near the right edge.
-                // Small windows keep the greedy layout to avoid very short lines.
-                if natural_breaks
-                    && width >= 24
-                    && current_width >= width - width / 8
-                    && ends_at_pause(&current_text)
-                {
-                    push_anchored_line(
-                        &mut lines,
-                        &mut current_text,
-                        &mut current_offsets,
-                        &mut current_width,
-                        current_start_char,
-                        current_end_char,
-                    );
-                }
-                continue;
-            }
-
-            // 如果去掉行末空格后恰好能放入当前行，则在行末悬挂折行
-            if current_width + seg_trimmed_width <= width {
-                if current_text.is_empty() {
-                    current_start_char = seg.start_char;
-                }
-                current_text.push_str(seg.text);
-                current_offsets.extend(&seg.char_offsets);
-                current_width += seg.width;
-                current_end_char = seg.end_char;
-                push_anchored_line(
-                    &mut lines,
-                    &mut current_text,
-                    &mut current_offsets,
-                    &mut current_width,
-                    current_start_char,
-                    current_end_char,
-                );
-                continue;
-            }
-
-            // 当前行放不下，如果当前行已有内容，先提交当前行
-            if !current_text.is_empty() {
-                push_anchored_line(
-                    &mut lines,
-                    &mut current_text,
-                    &mut current_offsets,
-                    &mut current_width,
-                    current_start_char,
-                    current_end_char,
-                );
-            }
-
-            // 新行检查：整段（含空格）放得下
-            if seg.width <= width {
+        // 如果去掉行末空格后恰好能放入当前行，则在行末悬挂折行
+        if current_width + seg_trimmed_width <= line_width {
+            if current_text.is_empty() {
                 current_start_char = seg.start_char;
-                current_text.push_str(seg.text);
-                current_offsets.extend(&seg.char_offsets);
-                current_width = seg.width;
-                current_end_char = seg.end_char;
-                continue;
             }
-
-            // 新行检查：去掉末尾空格后放得下
-            if seg_trimmed_width <= width {
-                current_start_char = seg.start_char;
-                current_text.push_str(seg.text);
-                current_offsets.extend(&seg.char_offsets);
-                current_width = seg.width;
-                current_end_char = seg.end_char;
-                push_anchored_line(
-                    &mut lines,
-                    &mut current_text,
-                    &mut current_offsets,
-                    &mut current_width,
-                    current_start_char,
-                    current_end_char,
-                );
-                continue;
-            }
-
-            // seg.width > width: 应急折行，按字形簇（Extended Grapheme Cluster）拆分
-            let mut g_char_cursor = 0;
-            for g_str in seg.text.graphemes(true) {
-                let g_chars_count = g_str.chars().count();
-                let g_offsets = &seg.char_offsets[g_char_cursor..g_char_cursor + g_chars_count];
-                g_char_cursor += g_chars_count;
-                let g_width = g_str.width();
-                let g_start = g_offsets.first().copied().unwrap_or(seg.start_char);
-                let g_end = g_offsets.last().map(|&x| x + 1).unwrap_or(g_start);
-
-                if current_width + g_width <= width {
-                    if current_text.is_empty() {
-                        current_start_char = g_start;
-                    }
-                    current_text.push_str(g_str);
-                    current_offsets.extend_from_slice(g_offsets);
-                    current_width += g_width;
-                    current_end_char = g_end;
-                } else {
-                    if !current_text.is_empty() {
-                        push_anchored_line(
-                            &mut lines,
-                            &mut current_text,
-                            &mut current_offsets,
-                            &mut current_width,
-                            current_start_char,
-                            current_end_char,
-                        );
-                    }
-                    current_start_char = g_start;
-                    current_text.push_str(g_str);
-                    current_offsets.extend_from_slice(g_offsets);
-                    current_width = g_width;
-                    current_end_char = g_end;
-
-                    if g_width >= width {
-                        push_anchored_line(
-                            &mut lines,
-                            &mut current_text,
-                            &mut current_offsets,
-                            &mut current_width,
-                            current_start_char,
-                            current_end_char,
-                        );
-                    }
-                }
-            }
-        }
-
-        if !current_text.is_empty() {
+            current_text.push_str(seg.text);
+            current_offsets.extend(&seg.char_offsets);
+            current_width += seg.width;
+            current_end_char = seg.end_char;
             push_anchored_line(
-                &mut lines,
+                lines,
                 &mut current_text,
                 &mut current_offsets,
                 &mut current_width,
                 current_start_char,
                 current_end_char,
             );
+            line_width = width;
+            continue;
         }
 
-        raw_start_char += raw_char_count + 1;
+        // 当前行放不下，如果当前行已有内容，先提交当前行
+        if !current_text.is_empty() {
+            push_anchored_line(
+                lines,
+                &mut current_text,
+                &mut current_offsets,
+                &mut current_width,
+                current_start_char,
+                current_end_char,
+            );
+            line_width = width;
+        }
+
+        // 新行检查：整段（含空格）放得下
+        if seg.width <= line_width {
+            current_start_char = seg.start_char;
+            current_text.push_str(seg.text);
+            current_offsets.extend(&seg.char_offsets);
+            current_width = seg.width;
+            current_end_char = seg.end_char;
+            continue;
+        }
+
+        // 新行检查：去掉末尾空格后放得下
+        if seg_trimmed_width <= line_width {
+            current_start_char = seg.start_char;
+            current_text.push_str(seg.text);
+            current_offsets.extend(&seg.char_offsets);
+            current_width = seg.width;
+            current_end_char = seg.end_char;
+            push_anchored_line(
+                lines,
+                &mut current_text,
+                &mut current_offsets,
+                &mut current_width,
+                current_start_char,
+                current_end_char,
+            );
+            line_width = width;
+            continue;
+        }
+
+        // seg.width > width: 应急折行，按字形簇（Extended Grapheme Cluster）拆分
+        let mut g_char_cursor = 0;
+        for g_str in seg.text.graphemes(true) {
+            let g_chars_count = g_str.chars().count();
+            let g_offsets = &seg.char_offsets[g_char_cursor..g_char_cursor + g_chars_count];
+            g_char_cursor += g_chars_count;
+            let g_width = g_str.width();
+            let g_start = g_offsets.first().copied().unwrap_or(seg.start_char);
+            let g_end = g_offsets.last().map(|&x| x + 1).unwrap_or(g_start);
+
+            if current_width + g_width <= line_width {
+                if current_text.is_empty() {
+                    current_start_char = g_start;
+                }
+                current_text.push_str(g_str);
+                current_offsets.extend_from_slice(g_offsets);
+                current_width += g_width;
+                current_end_char = g_end;
+            } else {
+                if !current_text.is_empty() {
+                    push_anchored_line(
+                        lines,
+                        &mut current_text,
+                        &mut current_offsets,
+                        &mut current_width,
+                        current_start_char,
+                        current_end_char,
+                    );
+                    line_width = width;
+                }
+                current_start_char = g_start;
+                current_text.push_str(g_str);
+                current_offsets.extend_from_slice(g_offsets);
+                current_width = g_width;
+                current_end_char = g_end;
+
+                if g_width >= line_width {
+                    push_anchored_line(
+                        lines,
+                        &mut current_text,
+                        &mut current_offsets,
+                        &mut current_width,
+                        current_start_char,
+                        current_end_char,
+                    );
+                    line_width = width;
+                }
+            }
+        }
     }
 
-    lines
+    if !current_text.is_empty() {
+        push_anchored_line(
+            lines,
+            &mut current_text,
+            &mut current_offsets,
+            &mut current_width,
+            current_start_char,
+            current_end_char,
+        );
+    }
+
+    debug_assert!(lines.len() > first_line);
+    indent
 }
 
 fn ends_at_pause(text: &str) -> bool {
@@ -557,12 +757,73 @@ fn push_anchored_line(
         start_char,
         end_char,
         char_offsets: offsets,
+        ..AnchoredLine::default()
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_reading_layout_preserves_every_glyph_and_source_range() {
+        let text = "自由意味着判断力。她写道：“到 2026 年，individual liberty 仍须经受检验。”开放的社会容许不同的人在同一问题上保留分歧。".repeat(14)
+            + "\n\n  第二段保留已有缩进，含有 e\u{301} 和 12.75%。";
+        assert!(text.split('\n').next().unwrap().chars().count() > 500);
+        let source: Vec<_> = text.chars().collect();
+        for width in [18, 38, 60, 96] {
+            for style in [ParagraphStyle::Spacing, ParagraphStyle::Indent] {
+                let lines = layout_section(&text, None, width, true, style, 1);
+                let mut seen = Vec::new();
+                for line in &lines {
+                    assert!(line.width() <= width, "{line:?}");
+                    assert!(
+                        !line
+                            .text
+                            .trim_start()
+                            .starts_with(['，', '。', '”', '？', '！', '；', '：', '）']),
+                        "{line:?}"
+                    );
+                    assert_eq!(line.text.chars().count(), line.char_offsets.len());
+                    for (ch, &offset) in line.text.chars().zip(&line.char_offsets) {
+                        assert_eq!(ch, source[offset]);
+                        if !ch.is_whitespace() {
+                            seen.push(offset);
+                        }
+                    }
+                }
+                assert_eq!(
+                    seen,
+                    (0..source.len())
+                        .filter(|&i| !source[i].is_whitespace())
+                        .collect::<Vec<_>>()
+                );
+                assert!(lines.iter().any(|line| line.text.contains("e\u{301}")));
+                assert!(lines.iter().any(|line| line.text.contains("12.75%")));
+                assert_eq!(
+                    lines
+                        .iter()
+                        .filter(|line| line.text.contains("individual"))
+                        .count(),
+                    14
+                );
+                assert_eq!(lines.first().unwrap().start_char, 0);
+                assert_eq!(lines.last().unwrap().end_char, source.len());
+                assert!(lines
+                    .windows(2)
+                    .all(|pair| pair[0].end_char == pair[1].start_char));
+                let indent = style == ParagraphStyle::Indent;
+                assert_eq!(lines[0].indent, if indent { 4 } else { 0 });
+                assert_eq!(lines[1].indent, 0);
+                let second = lines
+                    .iter()
+                    .find(|line| line.text.contains("第二段"))
+                    .unwrap();
+                assert_eq!(second.indent, if indent { 2 } else { 0 });
+                assert_eq!(second.gap_before, 0, "the source already has a blank line");
+            }
+        }
+    }
 
     fn section(text: &str) -> Section {
         Section {

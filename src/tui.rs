@@ -9,7 +9,7 @@ use crate::config::ReaderConfig;
 use crate::reader_input::action_for_key;
 use crate::reader_state::{NotificationKind, Overlay, ReaderAction, ReaderEffect, ReaderState};
 use crate::reader_writer::{ReaderWriter, WriteCommand};
-use crate::reading_data::{ReadingDataStore, SessionTracker};
+use crate::reading_data::{ReadingDataStore, ScreenDwell, SessionTracker};
 use crate::storage::Store;
 
 struct TerminalGuard;
@@ -90,18 +90,21 @@ fn run_reader_with_data(
     let mut exit = false;
     let (_hotkey_listener, hotkey_rx) = crate::hotkey::GlobalHotkeyListener::start_f12();
     let mut last_f12_toggle = Instant::now() - Duration::from_secs(1);
+    let mut screen_dwell = ScreenDwell::default();
+    screen_dwell.set_screen(state.reading_screen());
 
     while !exit {
         apply_receipts(&writer, &mut state);
         let now = Instant::now();
-        if !state.config.discreet_mode {
-            state.expire_notification(now);
-        }
+        state.expire_notification(now);
         if let Some(checkpoint) = session.tick(state.position, time::OffsetDateTime::now_utc(), now)
         {
             enqueue(&writer, WriteCommand::Session(checkpoint), &mut state);
         }
         terminal.draw(|frame| crate::reader_view::draw(frame, &state))?;
+        if state.reading_screen_visible() {
+            screen_dwell.resume(Instant::now());
+        }
 
         let mut global_f12 = false;
         while let Ok(()) = hotkey_rx.try_recv() {
@@ -133,7 +136,9 @@ fn run_reader_with_data(
                     }
                 }
                 Event::Resize(width, height) => {
+                    screen_dwell.pause(Instant::now());
                     state.resize(width, height);
+                    screen_dwell.set_screen(state.reading_screen());
                     if state.hidden {
                         terminal.clear()?;
                     }
@@ -142,17 +147,23 @@ fn run_reader_with_data(
             }
         }
 
-        let Some(action) = action else {
+        let Some(action) = action.or_else(|| state.auto_read_action(Instant::now())) else {
             continue;
         };
 
         let was_hidden = state.hidden;
         let previous_position = state.position;
+        let auto_read_seconds = state
+            .auto_reading()
+            .then(|| state.config.auto_read_seconds());
+        screen_dwell.pause(Instant::now());
         let effects = state.update(action);
         // Also catches :fold, not just the physical F12 key. No disk
         // work, session finalization or notification precedes this frame.
         if state.hidden && !was_hidden {
-            terminal.clear()?;
+            if !state.config.discreet_mode {
+                terminal.clear()?;
+            }
             terminal.draw(|frame| crate::reader_view::draw(frame, &state))?;
         }
         let wall = time::OffsetDateTime::now_utc();
@@ -171,6 +182,17 @@ fn run_reader_with_data(
             match effect {
                 ReaderEffect::SaveProgress(progress) => {
                     enqueue(&writer, WriteCommand::Progress(progress), &mut state);
+                }
+                ReaderEffect::ScreenTurned(turn) => {
+                    if let Some(page_turn) = screen_dwell.turn(
+                        &state.book_id,
+                        wall,
+                        turn,
+                        state.position,
+                        auto_read_seconds,
+                    ) {
+                        enqueue(&writer, WriteCommand::PageTurn(page_turn), &mut state);
+                    }
                 }
                 ReaderEffect::SaveConfig => {
                     enqueue(
@@ -204,6 +226,7 @@ fn run_reader_with_data(
                 }
             }
         }
+        screen_dwell.set_screen(state.reading_screen());
         if !state.hidden && state.position != previous_position {
             if let Some(checkpoint) = session.checkpoint(state.position, wall, now, true) {
                 enqueue(&writer, WriteCommand::Session(checkpoint), &mut state);
@@ -287,8 +310,10 @@ mod tests {
         let root = std::path::PathBuf::from(
             std::env::var_os("READER_TERMINAL_FIXTURE").expect("fixture directory"),
         );
-        let document =
-            crate::book::load_book(root.join("SECRET_TITLE - SECRET_AUTHOR.txt")).unwrap();
+        let book = std::env::var_os("READER_TERMINAL_BOOK")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("SECRET_TITLE - SECRET_AUTHOR.txt"));
+        let document = crate::book::load_book(book).unwrap();
         let mut store = Store::open(root.join("library.json")).unwrap();
         let id = store
             .add_book(&document, &document.path)
@@ -296,8 +321,10 @@ mod tests {
             .id
             .clone();
         store.record_open(&id);
-        let mut config = ReaderConfig::open(root.join("configuration.json")).unwrap();
-        config.discreet_mode = true;
+        let config_path = root.join("configuration.json");
+        let default_agent = !config_path.exists();
+        let mut config = ReaderConfig::open(config_path).unwrap();
+        config.discreet_mode |= default_agent;
         let data = ReadingDataStore::new(root.join("journal"), None);
         run_reader_with_data(document, id, &mut store, &mut config, data).unwrap();
     }
