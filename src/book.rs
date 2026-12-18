@@ -131,7 +131,15 @@ impl ContentMetrics {
         }
 
         let target = ((total as u128 * tenths as u128) + 500) / 1000;
-        let target = usize::try_from(target).unwrap_or(total).min(total);
+        self.position_at_offset(usize::try_from(target).unwrap_or(total))
+    }
+
+    pub(crate) fn position_at_offset(&self, offset: usize) -> TextPosition {
+        if self.section_char_counts.is_empty() || offset == 0 {
+            return TextPosition::default();
+        }
+        let total = self.total_chars();
+        let target = offset.min(total);
         if target == total {
             let section_index = self.section_char_counts.len() - 1;
             return TextPosition::new(section_index, self.section_char_counts[section_index]);

@@ -199,7 +199,7 @@ fn copy_book_atomically(source: &Path, target: &Path, expected_id: &str) -> Resu
     Ok(())
 }
 
-fn file_sha256(path: &Path) -> Result<String> {
+pub(crate) fn file_sha256(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)
         .with_context(|| format!("Failed to open {} for hashing", path.display()))?;
     let mut hasher = Sha256::new();

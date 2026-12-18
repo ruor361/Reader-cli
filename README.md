@@ -18,6 +18,8 @@ bookmarks, stable reading progress, and portable reading data.
 
 - Interactive bookshelf and script-friendly CLI commands
 - Calibre-Web OPDS browsing and downloads into the local bookshelf
+- Press `b` to choose a CWA shelf, magic shelf, or the newest 50 books
+- [Automatic and manual CWA KOSync](doc/usage.md#cwa-kosync) with Readest
 - Navigation by screen, percentage, table of contents, and search results
 - Progress and bookmarks that survive terminal resizing and text reflow
 - Managed imports that preserve source files and deduplicate identical content

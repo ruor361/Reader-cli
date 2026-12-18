@@ -199,6 +199,13 @@ impl ReaderState {
         state
     }
 
+    pub(crate) fn resume_synced(&mut self, position: TextPosition) {
+        self.position = self.metrics.clamp(position);
+        self.repaginate();
+        self.agent.resumed = true;
+        self.reset_auto_read_timer();
+    }
+
     pub fn current_progress(&self) -> Progress {
         Progress::new(self.position)
     }

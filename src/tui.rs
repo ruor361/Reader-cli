@@ -6,6 +6,8 @@ use ratatui::layout::Rect;
 
 use crate::book::BookDocument;
 use crate::config::ReaderConfig;
+use crate::kosync::auto::{AutoSync, Update};
+use crate::network::NetworkClient;
 use crate::reader_input::action_for_key;
 use crate::reader_state::{NotificationKind, Overlay, ReaderAction, ReaderEffect, ReaderState};
 use crate::reader_writer::{ReaderWriter, WriteCommand};
@@ -26,8 +28,18 @@ pub fn run_reader(
     store: &mut Store,
     config: &mut ReaderConfig,
 ) -> Result<()> {
+    run_reader_with_network(document, book_id, store, config, None)
+}
+
+pub fn run_reader_with_network(
+    document: BookDocument,
+    book_id: String,
+    store: &mut Store,
+    config: &mut ReaderConfig,
+    network: Option<&NetworkClient>,
+) -> Result<()> {
     let data = ReadingDataStore::open_default(config)?;
-    run_reader_with_data(document, book_id, store, config, data)
+    run_reader_with_data(document, book_id, store, config, data, network)
 }
 
 fn run_reader_with_data(
@@ -36,6 +48,7 @@ fn run_reader_with_data(
     store: &mut Store,
     config: &mut ReaderConfig,
     data: ReadingDataStore,
+    network: Option<&NetworkClient>,
 ) -> Result<()> {
     let sync_report = data.synchronize_store(store)?;
     for warning in sync_report.warnings {
@@ -45,12 +58,19 @@ fn run_reader_with_data(
         store.save()?;
     }
 
+    store.update_document_metrics(&book_id, &document);
+    // Never prompt for credentials in raw mode or from the worker.
+    let mut sync = store.book_by_id(&book_id).and_then(|book| {
+        AutoSync::start(&config.network_library, book, network).unwrap_or_else(|_| {
+            eprintln!("Automatic sync unavailable. Continuing locally.");
+            None
+        })
+    });
     let mut terminal = ratatui::init();
     let _guard = TerminalGuard;
     let size = terminal.size()?;
     let viewport = Rect::new(0, 0, size.width, size.height);
 
-    store.update_document_metrics(&book_id, &document);
     let saved = store.progress_for(&book_id).copied().unwrap_or_default();
     let bookmarks = store.bookmarks_for(&book_id).to_vec();
     let restored = store
@@ -97,6 +117,53 @@ fn run_reader_with_data(
         apply_receipts(&writer, &mut state);
         let now = Instant::now();
         state.expire_notification(now);
+        let update = sync
+            .as_mut()
+            .and_then(|s| s.poll(now, state.position, state.reading_screen_visible()));
+        if let Some(update) = update {
+            if let Update::Resume(position) = update {
+                state.resume_synced(position);
+                screen_dwell.set_screen(state.reading_screen());
+                let (tracker, cp) = SessionTracker::start(
+                    state.book_id.clone(),
+                    state.position,
+                    time::OffsetDateTime::now_utc(),
+                    now,
+                );
+                session = tracker;
+                enqueue(&writer, WriteCommand::Session(cp), &mut state);
+                enqueue(
+                    &writer,
+                    WriteCommand::Progress(state.current_progress()),
+                    &mut state,
+                );
+            }
+            if !state.hidden && !state.config.discreet_mode {
+                match update {
+                    Update::Resume(_) => {
+                        state.notify("Resumed from CWA", NotificationKind::Success)
+                    }
+                    Update::Conflict => state.notify(
+                        "CWA changed elsewhere. Sync paused.",
+                        NotificationKind::Info,
+                    ),
+                    Update::Ahead => {
+                        state.notify("CWA is ahead. Reopen to resume.", NotificationKind::Info)
+                    }
+                    Update::Offline => state.notify(
+                        "Sync unavailable. Local reading continues.",
+                        NotificationKind::Error,
+                    ),
+                    Update::Denied => {
+                        state.notify("Sync paused. Check login.", NotificationKind::Error)
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(update, Update::Denied | Update::Conflict) {
+                sync = None;
+            }
+        }
         if let Some(checkpoint) = session.tick(state.position, time::OffsetDateTime::now_utc(), now)
         {
             enqueue(&writer, WriteCommand::Session(checkpoint), &mut state);
@@ -228,6 +295,9 @@ fn run_reader_with_data(
         }
         screen_dwell.set_screen(state.reading_screen());
         if !state.hidden && state.position != previous_position {
+            if let Some(sync) = sync.as_mut() {
+                sync.moved();
+            }
             if let Some(checkpoint) = session.checkpoint(state.position, wall, now, true) {
                 enqueue(&writer, WriteCommand::Session(checkpoint), &mut state);
             }
@@ -248,6 +318,22 @@ fn run_reader_with_data(
     }
     if outcome.had_errors {
         anyhow::bail!("A local save operation failed during this session");
+    }
+    drop(_guard);
+    if let Some(sync) = sync {
+        let result = sync.finish(state.position);
+        if !state.config.discreet_mode && !state.hidden {
+            match result {
+                Update::Offline | Update::Denied => eprintln!("Saved locally. KOSync unconfirmed."),
+                Update::Conflict => {
+                    eprintln!("CWA changed elsewhere. Compare positions before reopening.")
+                }
+                Update::Ahead | Update::Resume(_) => {
+                    eprintln!("Remote progress preserved. Reopen to resume.")
+                }
+                _ => {}
+            }
+        }
     }
     Ok(())
 }
@@ -326,7 +412,7 @@ mod tests {
         let mut config = ReaderConfig::open(config_path).unwrap();
         config.discreet_mode |= default_agent;
         let data = ReadingDataStore::new(root.join("journal"), None);
-        run_reader_with_data(document, id, &mut store, &mut config, data).unwrap();
+        run_reader_with_data(document, id, &mut store, &mut config, data, None).unwrap();
     }
 
     #[test]

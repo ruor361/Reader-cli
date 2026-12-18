@@ -18,8 +18,17 @@ reader list
 reader shelf
 reader network
 reader network configure <url> [--username <name>] [--ca-certificate <file>]
+reader network login [--check]  (Windows)
+reader network logout           (Windows)
 reader network off
-reader network list
+reader network shelves
+reader network select <shelf>
+reader network list [--shelf <shelf>]
+reader kosync auto [--interval <seconds> | --off]
+reader kosync check
+reader kosync status <book-id-or-title>
+reader kosync pull <book-id-or-title> [--force]
+reader kosync push <book-id-or-title> [--force]
 reader open <book-id-or-title>
 reader resume
 reader remove <book-id-or-title> [--delete-file]
@@ -350,15 +359,14 @@ The address may be the website root or its `/opds` endpoint, including a reverse
 proxy subpath. The server must enable OPDS and grant the account download access.
 When authentication is required, Reader asks for the password with hidden input
 before entering the network view, unless credentials were supplied through
-environment variables or a local `.env`. It stores the configured address,
+environment variables, a local `.env` or Windows Credential Manager. It stores the configured address,
 username, and view switch; it never copies the password into `configuration.json`.
 The switch is remembered for the next launch.
 
 Downloads are validated and imported into the existing
 local `bookshelf_dir` (set with `reader refresh <DIR>`). Local reading progress and
-bookmarks keep working after download, including offline reading. Reader accesses
-the remote server through GET requests and does not synchronize Calibre-Web's
-reading position or edit/delete its books.
+bookmarks keep working after download, including offline reading. The OPDS shelf only issues GET
+requests. Use [KOSync](#cwa-kosync) separately for progress.
 
 EPUB is preferred, followed by TXT and PDF. Books offered only as MOBI/AZW3 remain
 visible with an `Unsupported` label and need conversion in Calibre. Scanned PDFs
@@ -376,7 +384,28 @@ For temporary overrides, use `READER_NETWORK_URL`, `READER_NETWORK_USERNAME`,
 `READER_NETWORK_PASSWORD`, and `READER_NETWORK_CA_CERT`. Password overrides are
 optional; interactive hidden input avoids placing a password in shell history.
 `reader network` starts directly in the network view;
-`reader network list` prints all catalog pages for scripting.
+Use **b** in the connected bookshelf to pick a collection. Move with arrows
+or j/k, press Enter to remember your choice, or Esc to cancel. R refreshes
+the choices and books. A selected collection keeps server order and shows
+only its members, including matching local copies. Select All books to
+restore the combined view. Use `reader network off` for local-only reading.
+
+```sh
+reader network shelves
+reader network select rated
+reader network list
+reader network list --shelf new
+reader network select shelf:7
+reader network select magic:12
+reader network select all
+```
+
+Use the actual keys from `shelves` or a unique title fragment. The star
+marks the current selection. `rated` resolves the visible Highly Rated
+magic shelf, so CWA decides the rating threshold. `new` uses the first
+50 unique entries from /opds/new. `--shelf` overrides one listing only.
+If an owner removes or restricts a shelf, reselect a visible one with b.
+An OPDS account can only see its own shelves and shared ones.
 
 Reader loads `.env` from the current working directory, falling back to the
 executable's directory. Use `READER_ENV_FILE` to select a file explicitly.
@@ -405,3 +434,88 @@ contains placeholders only. Reader does not print file contents or passwords.
 
 Libraries from older local builds may contain `Mobi` records. Those records and
 their reading data are preserved; opening MOBI files still requires conversion.
+
+### Remember a login on Windows
+
+Configure the HTTPS server and username first. Run `reader network login` in
+your terminal and enter the password at the hidden prompt. Reader checks
+the OPDS feed and, when automatic sync is enabled, the CWA sync login.
+Successful verification saves a generic credential in Windows Credential
+Manager for the current Windows user on this PC. It is scoped to the
+normalized OPDS endpoint and username. Reader never writes it into JSON
+or the bookshelf. A password specified in the environment or credential
+file takes priority. Remove that override before using the save command.
+
+Use `reader network login --check` to test the stored login without prompting,
+`reader network login` again to replace it, and `reader network logout` to
+remove the saved entry for this endpoint and account. Logout leaves the
+account on the server and any environment overrides unchanged.
+
+## CWA KOSync
+
+Enable KOReader Sync in Calibre-Web Automated (CWA). Configure Reader with the
+HTTPS website or OPDS address described above. Reader derives the sibling
+`/kosync` endpoint, preserving a reverse proxy prefix. In the Readest app,
+enter the HTTPS address ending in `/kosync`, choose File Content, and use
+the same CWA user and original file. No KOReader plugin is needed in Readest.
+An account change does not move progress between accounts.
+
+### Automatic progress
+
+```sh
+reader kosync auto
+reader kosync auto --interval 120
+reader kosync auto --off
+```
+
+The first command enables a 60-second interval. The second changes it to two
+minutes (valid range 10 to 86400 seconds). The third disables automatic
+exchange. This setting is saved in `network_library.kosync_interval_seconds`.
+Apply it before opening the reader. The network shelf display toggle is separate.
+
+- Opening a book starts one background worker for that book. It compares the
+  two positions and favors the further one. A delayed response cannot jump
+  the reader after navigation. Local progress ahead of CWA can be uploaded
+  on open, including progress saved during an offline session.
+- During reading the worker checks again after each interval. It uploads
+  changed progress without forcing rewinds. An unexpected change from
+  another device pauses conflicting updates for that session. Compare the
+  positions with `kosync status` before reopening if you want to keep a rewind.
+- Local saving runs separately. Network failures retry on the next interval.
+  Check credentials after a login rejection. On normal exit Reader saves
+  locally first and waits up to two seconds for the final sync. No service
+  runs when the reader is closed.
+- Reader reuses an authenticated OPDS shelf connection. Opening a book
+  directly uses a saved login when available, or prompts for a hidden password.
+  Leave it blank to continue locally. The timer never prompts for credentials.
+
+### Manual controls
+
+Close the book on one device before switching to the other. Use `reader list`
+to find the local book ID. For example, with a unique ID prefix:
+
+```sh
+reader kosync check
+reader kosync status a1b2c3
+reader kosync pull a1b2c3
+reader open a1b2c3
+reader kosync push a1b2c3
+```
+
+- `check` verifies the CWA login. `status` compares percentages after normal
+  local journal reconciliation. Neither changes the remote position.
+- `pull` adopts the remote position in the local journal and its configured
+  mirror. A missing remote record leaves local progress alone. Pulling counts
+  as recent activity with zero reading time.
+- `push` checks the current remote position and sends progress only if it
+  differs or no record exists. CWA can update the book's read status.
+  With automatic sync disabled, only this command sends progress.
+- Both directions guard against going backwards. After comparing positions,
+  use `--force` only to allow an intentional rewind on the destination.
+  CWA does not lock the record between the comparison and the write.
+- EPUB and TXT positions exchanged with Readest use a fraction of the book.
+  Reflow, edition and chapter sizes can shift the destination. Reader CLI
+  also carries its own Unicode anchor for compatible local copies. PDF uses
+  the physical page number, without an offset within the page.
+- The client targets CWA's HTTPS Basic authentication and progress responses.
+  It does not register accounts or sync highlights, notes or book files.

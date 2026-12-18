@@ -11,7 +11,7 @@ use reader::config::ReaderConfig;
 use reader::reading_data::{ReadingDataStore, ReadingEvent};
 use reader::shelf::{run_shelf_unified, ShelfOutcome};
 use reader::storage::{LibraryBook, Store};
-use reader::tui::run_reader;
+use reader::tui::run_reader_with_network;
 use unicode_width::UnicodeWidthStr;
 
 fn main() -> ExitCode {
@@ -41,15 +41,23 @@ fn run() -> Result<()> {
         return run_network_command(&mut config, command);
     }
     let mut store = Store::open_default()?;
-    synchronize_reading_data(&mut store, &config)?;
+    if !matches!(
+        cli.command,
+        Some(Command::Kosync {
+            command: reader::cli::KosyncCommand::Check | reader::cli::KosyncCommand::Auto { .. }
+        })
+    ) {
+        synchronize_reading_data(&mut store, &config)?;
+    }
 
     match cli.command {
         Some(Command::Import { file, open }) => {
             let entry = import_book_from_cli(&mut store, &config, file)?;
             if open {
-                open_book_in_reader(entry, &mut store, &mut config)?;
+                open_book_in_reader(entry, &mut store, &mut config, None)?;
             }
         }
+        Some(Command::Kosync { command }) => run_kosync(&mut config, &mut store, &command)?,
         Some(Command::List) => {
             print_library_table(&store);
         }
@@ -71,14 +79,14 @@ fn run() -> Result<()> {
         },
         Some(Command::Open { book }) => {
             let entry = store.resolve_book(&book)?.clone();
-            open_book_in_reader(entry, &mut store, &mut config)?;
+            open_book_in_reader(entry, &mut store, &mut config, None)?;
         }
         Some(Command::Resume) => {
             let entry = store
                 .last_book()?
                 .with_context(|| "No recent book. Open or import a book first.")?
                 .clone();
-            open_book_in_reader(entry, &mut store, &mut config)?;
+            open_book_in_reader(entry, &mut store, &mut config, None)?;
         }
         Some(Command::Remove { book, delete_file }) => {
             let removed = store.remove_book(&book)?;
@@ -134,7 +142,7 @@ fn run() -> Result<()> {
                 store.set_progress(&entry.id, target.progress());
                 store.save()?;
                 sync_sidecar_if_configured(&store, &config, &entry.id)?;
-                open_book_in_reader(entry, &mut store, &mut config)?;
+                open_book_in_reader(entry, &mut store, &mut config, None)?;
             }
             BookmarkCommand::Delete { book, bookmark } => {
                 let entry = store.resolve_book(&book)?.clone();
@@ -180,7 +188,7 @@ fn run() -> Result<()> {
         None => {
             if let Some(file) = cli.file_path() {
                 let entry = import_book_from_cli(&mut store, &config, file)?;
-                open_book_in_reader(entry, &mut store, &mut config)?;
+                open_book_in_reader(entry, &mut store, &mut config, None)?;
             } else if config.discreet_mode {
                 let entry = store
                     .last_book()?
@@ -188,7 +196,7 @@ fn run() -> Result<()> {
                         "No recent book found. Open a book with `reader <FILE>` or `reader shelf`."
                     })?
                     .clone();
-                open_book_in_reader(entry, &mut store, &mut config)?;
+                open_book_in_reader(entry, &mut store, &mut config, None)?;
             } else {
                 bail!("Pass a book path or use a subcommand. Try `reader --help`.");
             }
@@ -198,8 +206,90 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+fn run_kosync(
+    config: &mut ReaderConfig,
+    store: &mut Store,
+    command: &reader::cli::KosyncCommand,
+) -> Result<()> {
+    use reader::cli::KosyncCommand::*;
+    let query = match command {
+        Auto { interval, off } => {
+            let seconds = interval.unwrap_or(60);
+            if !off {
+                // Validate the configured origin without requesting credentials or sending data.
+                reader::network::NetworkClient::new(&config.network_library)?.require_https()?;
+            }
+            config.network_library.kosync_interval_seconds = (!off).then_some(seconds);
+            config.save()?;
+            if *off {
+                println!("Automatic KOSync disabled.");
+            } else {
+                println!("Automatic KOSync enabled on open, every {seconds}s while reading, and on exit.");
+            }
+            return Ok(());
+        }
+        Check => {
+            reader::kosync::Client::connect(&config.network_library)?;
+            println!("CWA KOSync login OK.");
+            return Ok(());
+        }
+        Status { book } | Pull { book, .. } | Push { book, .. } => book,
+    };
+    let book = store.resolve_book(query)?;
+    let client = reader::kosync::Client::connect(&config.network_library)?;
+    let comparison = client.compare(book)?;
+    println!("{}", comparison.summary());
+    match command {
+        Pull { force, .. } => {
+            if let Some(checkpoint) = comparison.pull(book, *force)? {
+                let id = book.id.clone();
+                let data = ReadingDataStore::open_default(config)?;
+                print_sync_warnings(data.upsert_event(&checkpoint)?);
+                synchronize_reading_data(store, config)?;
+                sync_sidecar_if_configured(store, config, &id)?;
+                if store.progress_for(&id).map(|p| p.position)
+                    != Some(checkpoint.event.end_position)
+                {
+                    bail!(
+                        "A newer journal entry took precedence. Check local time and sync status."
+                    );
+                }
+                println!("Applied CWA position locally.");
+            } else {
+                println!("Position unchanged.");
+            }
+        }
+        Push { force, .. } => {
+            if client.push(&comparison, *force)? {
+                println!("CWA confirmed progress update.");
+            } else {
+                println!("Position unchanged.");
+            }
+        }
+        Status { .. } | Check | Auto { .. } => {}
+    }
+    Ok(())
+}
+
 fn run_network_command(config: &mut ReaderConfig, command: &NetworkCommand) -> Result<()> {
     match command {
+        #[cfg(windows)]
+        NetworkCommand::Login { check } => {
+            reader::network::NetworkClient::new(&config.network_library)?.windows_login(
+                *check,
+                config.network_library.kosync_interval_seconds.is_some(),
+            )?;
+            if *check {
+                println!("Saved login verified.");
+            } else {
+                println!("Login verified and saved in Windows Credential Manager.");
+            }
+        }
+        #[cfg(windows)]
+        NetworkCommand::Logout => {
+            reader::network::NetworkClient::new(&config.network_library)?.windows_logout()?;
+            println!("Reader credential removed from Windows Credential Manager.");
+        }
         NetworkCommand::Configure {
             url,
             username,
@@ -221,6 +311,13 @@ fn run_network_command(config: &mut ReaderConfig, command: &NetworkCommand) -> R
                     bail!("The CA file contains no PEM certificates.");
                 }
             }
+            if config.network_library.url.as_deref() != Some(url.as_str())
+                || username
+                    .as_ref()
+                    .is_some_and(|name| Some(name) != config.network_library.username.as_ref())
+            {
+                config.network_library.collection = None;
+            }
             config.network_library.url = Some(url.to_string());
             if env_file.is_some() {
                 config.network_library.env_file = env_file;
@@ -233,16 +330,48 @@ fn run_network_command(config: &mut ReaderConfig, command: &NetworkCommand) -> R
                     Some(path.canonicalize().unwrap_or_else(|_| path.clone()));
             }
             config.save()?;
-            println!("Network library configured: {url}\nUse `reader shelf` and press w, or `reader network`. Passwords come from .env / environment variables or hidden input; they are never copied into configuration.json.");
+            println!("Network library configured: {url}\nUse `reader shelf` and press w, or `reader network`. Passwords are never copied into configuration.json.");
         }
         NetworkCommand::Off => {
             config.network_library.enabled = false;
             config.save()?;
             println!("Network view off. `reader shelf` will show local books.");
         }
-        NetworkCommand::List => {
+        NetworkCommand::Shelves | NetworkCommand::Select { .. } | NetworkCommand::List { .. } => {
+            use reader::network::collections::resolve;
             let client = reader::network::NetworkClient::connect(&config.network_library)?;
-            for book in client.books()? {
+            let current = config
+                .network_library
+                .collection
+                .as_deref()
+                .unwrap_or("all");
+            let requested = match command {
+                NetworkCommand::Shelves => {
+                    for item in client.collections()? {
+                        let mark = if current == item.key { "*" } else { " " };
+                        let alias = if item.is_rated() { " [rated]" } else { "" };
+                        println!("{mark} {}  {}{alias}", item.key, item.title);
+                    }
+                    return Ok(());
+                }
+                NetworkCommand::Select { shelf } => {
+                    let choices = client.collections()?;
+                    let item = resolve(&choices, shelf)?;
+                    config.network_library.collection = Some(item.key.clone());
+                    config.network_library.enabled = true;
+                    config.save()?;
+                    println!("Selected {}  {}", item.key, item.title);
+                    return Ok(());
+                }
+                NetworkCommand::List { shelf } => shelf.as_deref().unwrap_or(current),
+                _ => unreachable!(),
+            };
+            let key = if matches!(requested, "all" | "new") {
+                requested.to_owned()
+            } else {
+                resolve(&client.collections()?, requested)?.key.clone()
+            };
+            for book in client.collection_books(&key)? {
                 println!(
                     "{}  {}  {}",
                     book.format
@@ -280,7 +409,7 @@ fn run_bookshelves(store: &mut Store, config: &mut ReaderConfig, mut network: bo
         match outcome {
             ShelfOutcome::Exit => break,
             ShelfOutcome::Open(book) => {
-                if let Err(err) = open_book_in_reader(book, store, config) {
+                if let Err(err) = open_book_in_reader(book, store, config, client.as_ref()) {
                     notice = Some(format!("Cannot open book: {err:#}"));
                 }
             }
@@ -341,6 +470,7 @@ fn open_book_in_reader(
     mut entry: reader::storage::LibraryBook,
     store: &mut Store,
     config: &mut ReaderConfig,
+    network: Option<&reader::network::NetworkClient>,
 ) -> Result<()> {
     if entry.missing {
         bail!(
@@ -362,7 +492,7 @@ fn open_book_in_reader(
     let book_id = store.add_book(&document, &entry.path)?.id.clone();
     synchronize_reading_data(store, config)?;
     store.save()?;
-    run_reader(document, book_id.clone(), store, config)?;
+    run_reader_with_network(document, book_id.clone(), store, config, network)?;
     sync_sidecar_if_configured(store, config, &book_id)?;
     Ok(())
 }

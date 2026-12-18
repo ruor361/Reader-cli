@@ -5,6 +5,7 @@ pub mod cli;
 pub mod config;
 pub mod discreet;
 pub mod hotkey;
+pub mod kosync;
 pub mod network;
 pub mod network_shelf;
 pub mod pagination;

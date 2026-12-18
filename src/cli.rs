@@ -42,6 +42,11 @@ pub enum Command {
         open: bool,
     },
     List,
+    /// Exchange reading positions with Calibre-Web Automated over HTTPS.
+    Kosync {
+        #[command(subcommand)]
+        command: KosyncCommand,
+    },
     /// Browse or configure a Calibre-Web OPDS bookshelf.
     Network {
         #[command(subcommand)]
@@ -86,7 +91,46 @@ pub enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum KosyncCommand {
+    /// Enable startup, periodic and exit sync (default 60 seconds), or disable it.
+    Auto {
+        #[arg(long,value_name="SECONDS",value_parser=clap::value_parser!(u64).range(10..=86400),conflicts_with="off")]
+        interval: Option<u64>,
+        #[arg(long)]
+        off: bool,
+    },
+    /// Check authentication without changing any progress.
+    Check,
+    /// Compare local and remote positions.
+    Status { book: String },
+    /// Apply a remote position to the local journal.
+    Pull {
+        book: String,
+        /// Allow moving local progress backwards.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Publish the local position after comparing the server's current position.
+    Push {
+        book: String,
+        /// Allow replacing a later remote position.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum NetworkCommand {
+    /// Verify and save the configured account in Windows Credential Manager.
+    #[cfg(windows)]
+    Login {
+        /// Verify only the saved Windows credential, without prompting or saving.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Forget the Windows credential for this server and account.
+    #[cfg(windows)]
+    Logout,
     /// Save the server address and optional username / private CA (never a password).
     Configure {
         url: String,
@@ -100,8 +144,15 @@ pub enum NetworkCommand {
     },
     /// Start the shelf with the local library again.
     Off,
-    /// Print remote books without starting the TUI (prompts for login if needed).
-    List,
+    /// List the ordinary and magic shelves visible to this account.
+    Shelves,
+    /// Choose a persistent shelf by key or unique name.
+    Select { shelf: String },
+    /// Print the selected shelf. Override with all, new, rated, or a shelf key.
+    List {
+        #[arg(long)]
+        shelf: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -1,4 +1,7 @@
-//! Read-only Calibre-Web OPDS access. Credentials stay in memory.
+//! Calibre-Web OPDS access and the shared HTTPS transport for KOSync.
+pub mod collections;
+#[cfg(windows)]
+mod credential;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -228,37 +231,140 @@ impl NetworkClient {
         let mut client = Self::new(config)?;
         let probe = client.get(client.base.clone())?;
         if probe.status() == StatusCode::UNAUTHORIZED {
-            if client.base.scheme() != "https" {
-                bail!("Use HTTPS before signing in to the network library.");
-            }
-            let username = client
-                .login_username
-                .take()
-                .filter(|name| !name.trim().is_empty());
-            let username = match username {
-                Some(name) => name,
-                None => {
-                    print!("Network library username: ");
-                    std::io::stdout().flush()?;
-                    let mut name = String::new();
-                    std::io::stdin().read_line(&mut name)?;
-                    let name = name.trim().to_string();
-                    if name.is_empty() {
-                        bail!("Network login cancelled: username is empty.");
-                    }
-                    name
-                }
-            };
-            let password = match client.login_password.take() {
-                Some(password) => password,
-                None => rpassword::prompt_password("Network library password (hidden): ")?,
-            };
-            client.credentials = Some((username, password));
+            client.prepare_login()?;
             check_status(client.get(client.base.clone())?)?;
         } else {
             check_status(probe)?;
         }
         Ok(client)
+    }
+
+    pub fn require_https(&self) -> Result<()> {
+        if self.base.scheme() != "https" {
+            bail!("Use HTTPS before signing in to the network library.");
+        }
+        Ok(())
+    }
+
+    fn prepare_login(&mut self) -> Result<()> {
+        self.require_https()?;
+        let username = self
+            .login_username
+            .take()
+            .filter(|name| !name.trim().is_empty());
+        let username = match username {
+            Some(name) => name,
+            None => {
+                print!("Network library username: ");
+                std::io::stdout().flush()?;
+                let mut name = String::new();
+                std::io::stdin().read_line(&mut name)?;
+                let name = name.trim().to_string();
+                if name.is_empty() {
+                    bail!("Network login cancelled: username is empty.");
+                }
+                name
+            }
+        };
+        #[cfg(windows)]
+        if self.login_password.is_none() {
+            self.login_password = credential::read(&self.base, &username)?;
+        }
+        let password = match self.login_password.take() {
+            Some(password) => password,
+            None => rpassword::prompt_password("Network library password (hidden): ")?,
+        };
+        if password.is_empty() {
+            bail!("Network login cancelled.");
+        }
+        self.credentials = Some((username, password));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn configured_user(&self) -> Result<&str> {
+        self.require_https()?;
+        self.login_username
+            .as_deref()
+            .filter(|s| {
+                !s.trim().is_empty() && !s.contains(':') && !s.chars().any(char::is_control)
+            })
+            .context("Configure a network username first.")
+    }
+
+    #[cfg(windows)]
+    pub fn windows_login(mut self, check: bool, verify_sync: bool) -> Result<()> {
+        let user = self.configured_user()?.to_owned();
+        if self.login_password.is_some() {
+            bail!("Remove the explicit password override before using Windows Credential Manager.");
+        }
+        let password = if check {
+            credential::read(&self.base, &user)?
+                .context("No saved login. Run reader network login.")?
+        } else {
+            let prompt = format!(
+                "CWA password for {user} at {} (hidden, Enter to cancel): ",
+                self.base
+            );
+            rpassword::prompt_password(prompt)?
+        };
+        if password.is_empty() {
+            bail!("Login cancelled.");
+        }
+        self.credentials = Some((user, password));
+        self.page(self.base.clone())
+            .context("OPDS login check failed")?;
+        if verify_sync {
+            crate::kosync::Client::verify(&self)?;
+        }
+        if !check {
+            let (user, password) = self.credentials.as_ref().context("Missing login")?;
+            credential::write(&self.base, user, password)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn windows_logout(&self) -> Result<()> {
+        credential::forget(&self.base, self.configured_user()?)
+    }
+
+    pub(crate) fn signed_in(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    /// Reuse OPDS transport settings, without probing OPDS or following redirects.
+    pub(crate) fn kosync_transport(config: &NetworkLibraryConfig) -> Result<Self> {
+        let mut client = Self::new(config)?;
+        client.prepare_login()?;
+        Ok(client)
+    }
+
+    pub(crate) fn kosync_request(
+        &self,
+        method: reqwest::Method,
+        endpoint: &str,
+    ) -> Result<reqwest::blocking::RequestBuilder> {
+        // Both /opds and /opds/ name the same catalog under a proxy prefix.
+        let mut base = self.base.clone();
+        base.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid CWA URL"))?
+            .pop_if_empty()
+            .pop()
+            .push("kosync")
+            .push("");
+        let url = base.join(endpoint)?;
+        ensure_same_origin(&self.base, &url)?;
+        if self.base.scheme() != "https" || !url.path().starts_with(base.path()) {
+            bail!("Invalid KOSync endpoint.");
+        }
+        let (name, password) = self.credentials.as_ref().context("Missing KOSync login")?;
+        Ok(self
+            .client
+            .request(method, url)
+            .basic_auth(name, Some(password))
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(Duration::from_secs(15)))
     }
 
     pub fn catalog_url(&self, query: &str) -> Result<Url> {
@@ -285,7 +391,11 @@ impl NetworkClient {
 
     /// Fetch all pages for the script-friendly `network list` command.
     pub fn books(&self) -> Result<Vec<RemoteBook>> {
-        let mut next = Some(self.catalog_url("")?);
+        self.collect_books(self.catalog_url("")?, usize::MAX)
+    }
+
+    fn collect_books(&self, start: Url, limit: usize) -> Result<Vec<RemoteBook>> {
+        let mut next = Some(start);
         let mut visited = HashSet::new();
         let mut books = Vec::new();
         let mut ids = HashSet::new();
@@ -297,6 +407,9 @@ impl NetworkClient {
             for book in page.books {
                 if ids.insert(book.id.clone()) {
                     books.push(book);
+                    if books.len() >= limit {
+                        return Ok(books);
+                    }
                 }
             }
             next = page.next;
@@ -616,6 +729,32 @@ mod tests {
             login_username: None,
             login_password: None,
         }
+    }
+
+    #[test]
+    fn kosync_keeps_proxy_prefix_and_requires_https() {
+        let mut net = client(server_url("https://example.org/private/opds/").unwrap());
+        net.login_username = Some("test".to_string());
+        net.login_password = Some("test".to_string());
+        net.prepare_login().unwrap();
+        let req = net
+            .kosync_request(reqwest::Method::GET, "users/auth")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.url().as_str(),
+            "https://example.org/private/kosync/users/auth"
+        );
+        assert!(req.headers().contains_key(reqwest::header::AUTHORIZATION));
+        assert!(net
+            .kosync_request(reqwest::Method::GET, "https://other.example/")
+            .is_err());
+        assert!(net
+            .kosync_request(reqwest::Method::GET, "../private")
+            .is_err());
+        let mut http = client(server_url("http://example.org").unwrap());
+        assert!(http.prepare_login().is_err());
     }
 
     #[test]

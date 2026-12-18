@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::book::BookFormat;
 use crate::config::ReaderConfig;
+use crate::network::collections::Collection;
 use crate::network::{DownloadedBook, NetworkClient, RemoteBook};
 use crate::storage::{LibraryBook, ScanDirResult, Store};
 use crate::ui::{
@@ -61,7 +62,13 @@ pub fn run_shelf_unified(
         app.message = notice;
     }
     if let Some(client) = client {
+        app.picker.key = config
+            .network_library
+            .collection
+            .clone()
+            .unwrap_or_else(|| "all".into());
         app.network_client = Some(client);
+        app.load_choices();
         app.sync_network();
     }
 
@@ -123,6 +130,7 @@ impl ShelfFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShelfMode {
+    Collections,
     Browse,
     Search,
     ConfigureBookshelf,
@@ -153,7 +161,31 @@ struct ShelfRow {
     source: BookSource,
 }
 
+#[derive(Default)]
+struct Picker {
+    key: String,
+    choices: Vec<Collection>,
+    cursor: usize,
+    pending: Option<Receiver<Result<Vec<Collection>>>>,
+}
+
+impl Picker {
+    fn active(&self) -> bool {
+        !matches!(self.key.as_str(), "" | "all")
+    }
+    fn label(&self) -> &str {
+        if !self.active() {
+            return "My Library";
+        }
+        self.choices
+            .iter()
+            .find(|c| c.key == self.key)
+            .map_or(&self.key, |c| c.title.as_str())
+    }
+}
+
 struct ShelfApp {
+    picker: Picker,
     books: Vec<ShelfRow>,
     visible: Vec<usize>,
     selection: usize,
@@ -187,6 +219,7 @@ impl Default for ShelfApp {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         }
     }
 }
@@ -208,6 +241,7 @@ impl ShelfApp {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.refresh_from_store(store);
         if let Some(result) = scan_result {
@@ -221,6 +255,14 @@ impl ShelfApp {
     }
 
     fn refresh_from_store(&mut self, store: &Store) {
+        if self.picker.active() {
+            self.sync_network();
+        } else {
+            self.load_local(store);
+        }
+    }
+
+    fn load_local(&mut self, store: &Store) {
         self.books = store
             .library()
             .books()
@@ -242,19 +284,29 @@ impl ShelfApp {
     }
 
     fn merge_remote_books(&mut self, remote_books: Vec<RemoteBook>, store: &Store) {
-        self.refresh_from_store(store);
+        self.load_local(store);
+        let scoped = self.picker.active();
+        let local = if scoped {
+            std::mem::take(&mut self.books)
+        } else {
+            Vec::new()
+        };
         let local_books = store.library().books();
         for remote in remote_books {
-            let already_local = local_books.iter().any(|b| {
+            let already_local = local_books.iter().position(|b| {
                 let same_title = b.title.trim().eq_ignore_ascii_case(remote.title.trim());
                 let same_author = match (&b.author, &remote.author) {
                     (Some(a1), Some(a2)) => a1.trim().eq_ignore_ascii_case(a2.trim()),
                     (None, None) => true,
                     _ => false,
                 };
-                same_title && same_author
+                same_title && same_author && (!scoped || !b.missing)
             });
-            if !already_local {
+            if let Some(i) = already_local {
+                if scoped {
+                    self.books.push(local[i].clone());
+                }
+            } else {
                 self.books.push(ShelfRow {
                     id: remote.id.clone(),
                     title: remote.title.clone(),
@@ -282,14 +334,29 @@ impl ShelfApp {
         self.message = format!("View: {}", self.filter.label());
     }
 
+    fn load_choices(&mut self) {
+        if let Some(client) = self.network_client.clone() {
+            let (tx, rx) = mpsc::channel();
+            self.picker.pending = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(client.collections());
+            });
+        }
+    }
+
     fn sync_network(&mut self) {
+        if self.picker.active() {
+            self.books.clear();
+            self.recompute_visible();
+        }
+        let key = self.picker.key.clone();
         if let Some(client) = &self.network_client {
             let client = client.clone();
             let (tx, rx) = mpsc::channel();
             self.pending_network = Some(rx);
             self.is_syncing_network = true;
             std::thread::spawn(move || {
-                let _ = tx.send(client.books());
+                let _ = tx.send(client.collection_books(&key));
             });
         }
     }
@@ -305,6 +372,23 @@ impl ShelfApp {
     }
 
     fn poll(&mut self, store: &mut Store, config: &ReaderConfig) -> Option<ShelfOutcome> {
+        if let Some(rx) = &self.picker.pending {
+            match rx.try_recv() {
+                Ok(Ok(items)) => {
+                    self.picker.pending = None;
+                    self.picker.cursor = items
+                        .iter()
+                        .position(|item| item.key == self.picker.key)
+                        .unwrap_or(0);
+                    self.picker.choices = items;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                _ => {
+                    self.picker.pending = None;
+                    self.message = "Cannot refresh shelves. Press R to retry.".into();
+                }
+            }
+        }
         if let Some(rx) = self.pending_download.as_ref() {
             match rx.try_recv() {
                 Ok(Ok(download)) => {
@@ -377,6 +461,7 @@ impl ShelfApp {
             .collect();
 
         match self.sort {
+            ShelfSort::Recent if self.picker.active() => {}
             ShelfSort::Recent => indices.sort_by(|&a, &b| {
                 let at = self.books[a].last_opened;
                 let bt = self.books[b].last_opened;
@@ -459,6 +544,7 @@ impl ShelfSort {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShelfCommandUi {
+    Collections,
     Open,
     Next,
     Previous,
@@ -506,6 +592,16 @@ const QUIT_KEYS: &[KeyChord] = &[
 ];
 
 const SHELF_BINDINGS: &[KeyBinding<ShelfCommandUi>] = &[
+    KeyBinding {
+        command: ShelfCommandUi::Collections,
+        chords: &[KeyChord::plain(KeyCode::Char('b'))],
+        keys: "b",
+        hud_keys: "b",
+        label: "Choose CWA shelf",
+        short_label: "Shelves",
+        show_in_hud: true,
+        hud_priority: 0,
+    },
     KeyBinding {
         command: ShelfCommandUi::Network,
         chords: &[KeyChord::plain(KeyCode::Char('w'))],
@@ -679,6 +775,41 @@ fn handle_key(
     }
 
     match app.mode {
+        ShelfMode::Collections => {
+            let picker = &mut app.picker;
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => app.mode = ShelfMode::Browse,
+                KeyCode::Up | KeyCode::Char('k') => picker.cursor = picker.cursor.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    picker.cursor = (picker.cursor + 1).min(picker.choices.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    if let Some(item) = picker.choices.get(picker.cursor) {
+                        let before = config.network_library.collection.replace(item.key.clone());
+                        if let Err(err) = config.save() {
+                            config.network_library.collection = before;
+                            app.message = format!("Save failed: {err}");
+                            return Ok(None);
+                        }
+                        picker.key = item.key.clone();
+                        app.mode = ShelfMode::Browse;
+                        app.query.clear();
+                        app.sort = ShelfSort::Recent;
+                        app.filter = ShelfFilter::All;
+                        app.selection = 0;
+                        app.message.clear();
+                        app.books.clear();
+                        app.recompute_visible();
+                        if !app.picker.active() {
+                            app.load_local(store);
+                        }
+                        app.sync_network();
+                    }
+                }
+                _ => {}
+            }
+            Ok(None)
+        }
         ShelfMode::Browse => handle_browse_key(key, app, store, config),
         ShelfMode::Search => handle_search_key(key, app),
         ShelfMode::ConfigureBookshelf => handle_configure_bookshelf_key(key, app, store, config),
@@ -704,6 +835,22 @@ fn handle_browse_key(
     config: &mut ReaderConfig,
 ) -> Result<Option<ShelfOutcome>> {
     match command_for(SHELF_BINDINGS, key) {
+        Some(ShelfCommandUi::Collections) => {
+            if app.network_client.is_none() {
+                app.message = "Press w to connect first.".into();
+            } else {
+                app.picker.cursor = app
+                    .picker
+                    .choices
+                    .iter()
+                    .position(|c| c.key == app.picker.key)
+                    .unwrap_or(0);
+                if app.picker.choices.is_empty() && app.picker.pending.is_none() {
+                    app.load_choices();
+                }
+                app.mode = ShelfMode::Collections;
+            }
+        }
         Some(ShelfCommandUi::Network) => {
             if app.network_client.is_some() {
                 app.cycle_filter();
@@ -714,6 +861,7 @@ fn handle_browse_key(
         }
         Some(ShelfCommandUi::SyncNetwork) => {
             if app.network_client.is_some() {
+                app.load_choices();
                 app.sync_network();
                 app.message = "Syncing network books...".into();
             } else {
@@ -1046,13 +1194,17 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &ShelfApp, store: &Store, _config: 
                 ""
             };
             Line::from(vec![
-                Span::styled("My Library", palette.accent()),
+                Span::styled(app.picker.label(), palette.accent()),
                 Span::styled(
                     format!(
                         "  {} of {} books  ·  sort: {}{filter_info}{sync_info}",
                         app.visible.len(),
                         app.books.len(),
-                        app.sort.label()
+                        if app.picker.active() && app.sort == ShelfSort::Recent {
+                            "CWA"
+                        } else {
+                            app.sort.label()
+                        }
                     ),
                     palette.body(),
                 ),
@@ -1064,9 +1216,15 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &ShelfApp, store: &Store, _config: 
     let inner = Block::default().borders(Borders::NONE).inner(body_area);
     if app.books.is_empty() {
         frame.render_widget(
-            Paragraph::new("No books in library. Press `i` or use `reader import <file>`.")
-                .style(palette.muted())
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(if app.is_syncing_network {
+                "Loading books..."
+            } else if app.picker.active() {
+                "Shelf empty or unavailable. Press b to choose another."
+            } else {
+                "No books in library. Press `i` or use `reader import <file>`."
+            })
+            .style(palette.muted())
+            .wrap(Wrap { trim: false }),
             inner,
         );
     } else if app.visible.is_empty() {
@@ -1094,6 +1252,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &ShelfApp, store: &Store, _config: 
     }
 
     let actions = match app.mode {
+        ShelfMode::Collections => shelf_prompt_actions(
+            &[("↑↓", "Choose"), ("Enter", "Apply"), ("Esc", "Cancel")],
+            palette,
+        ),
         ShelfMode::Browse => action_line(SHELF_BINDINGS, app.viewport.width, palette),
         ShelfMode::Search => shelf_prompt_actions(
             &[("Enter", "Apply"), ("Backspace", "Edit"), ("Esc", "Cancel")],
@@ -1129,6 +1291,49 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &ShelfApp, store: &Store, _config: 
         );
     }
 
+    if app.mode == ShelfMode::Collections {
+        let area = centered_rect(80, 78, frame.area());
+        frame.render_widget(Clear, area);
+        let picker = &app.picker;
+        let rows = usize::from(area.height.saturating_sub(2)).max(1);
+        let start = (picker.cursor + 1).saturating_sub(rows);
+        let mut lines: Vec<_> = picker
+            .choices
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(rows)
+            .map(|(i, c)| {
+                let label = if c.is_rated() { "高分 · " } else { "" };
+                let mark = if c.key == picker.key { "*" } else { " " };
+                let (arrow, style) = if i == picker.cursor {
+                    (">", palette.accent())
+                } else {
+                    (" ", palette.body())
+                };
+                Line::styled(
+                    format!("{arrow}{mark} {label}{}  [{}]", c.title, c.key),
+                    style,
+                )
+            })
+            .collect();
+        if lines.is_empty() {
+            lines.push(Line::from(if picker.pending.is_some() {
+                "Loading shelves..."
+            } else {
+                "No shelves loaded. Esc, then R to retry."
+            }));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(palette.popup()).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" CWA 书单 / Shelves ")
+                    .border_style(palette.border()),
+            ),
+            area,
+        );
+    }
     if app.mode == ShelfMode::Help {
         draw_shelf_help(frame, palette);
     }
@@ -1510,6 +1715,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.recompute_visible();
         assert_eq!(app.visible.len(), 2);
@@ -1532,6 +1738,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.books[1].author = Some("Rustacean".into());
         app.query = "rust".into();
@@ -1567,6 +1774,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.recompute_visible();
         assert_eq!(app.books[app.visible[0]].id, "c");
@@ -1595,6 +1803,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.recompute_visible();
         let titles: Vec<&str> = app
@@ -1626,6 +1835,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.books[0].progress_tenths = 500;
         app.books[1].progress_tenths = 250;
@@ -1656,6 +1866,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.cycle_sort();
         assert_eq!(app.sort, ShelfSort::Title);
@@ -1686,6 +1897,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.move_selection(-1);
         assert_eq!(app.selection, 2);
@@ -1741,6 +1953,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         let outcome = handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -1770,6 +1983,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         let outcome = handle_key(
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
@@ -1831,6 +2045,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         let outcome = handle_key(
             KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
@@ -1860,6 +2075,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         let outcome = handle_key(
             KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
@@ -1889,6 +2105,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         handle_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -1924,6 +2141,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         handle_key(
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -1985,6 +2203,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         let outcome = handle_key(
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
@@ -2018,6 +2237,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         let outcome = handle_key(
             KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
@@ -2106,6 +2326,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.books[0].progress_tenths = 500;
         let config = ReaderConfig::default();
@@ -2194,6 +2415,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.recompute_visible();
         let ordered_ids: Vec<&str> = app
@@ -2254,6 +2476,13 @@ mod tests {
             },
         ];
 
+        let mut scoped = ShelfApp::default();
+        scoped.picker.key = "new".into();
+        scoped.merge_remote_books(vec![remotes[1].clone()], &store);
+        assert_eq!(scoped.books.len(), 1);
+        assert_eq!(scoped.books[0].id, "remote_new");
+        scoped.merge_remote_books(remotes.iter().rev().cloned().collect(), &store);
+        assert_eq!(scoped.books[scoped.visible[1]].id, "local_id");
         app.merge_remote_books(remotes, &store);
         // Only 1 duplicate skipped, 1 new added => total 2 books
         assert_eq!(app.books.len(), 2);
@@ -2311,6 +2540,7 @@ mod tests {
             pending_network: None,
             pending_download: None,
             is_syncing_network: false,
+            picker: Picker::default(),
         };
         app.recompute_visible();
         assert_eq!(app.visible.len(), 2);

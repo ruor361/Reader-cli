@@ -29,6 +29,9 @@ All paths in this table are relative to `src/`.
 | `tui.rs` | Reader event loop, effect execution, resize handling, sessions, and persistence |
 | `shelf.rs` | Local shelf, import/search/sort/removal, network switching, and `ShelfOutcome` |
 | `network.rs` | OPDS requests/parsing, authentication, URL/certificate checks, and validated download/import |
+| `kosync/auto.rs` | Per-book worker, periodic scheduling, conflict checks and bounded exit wait |
+| `kosync.rs` | CWA progress exchange, KOReader partial MD5, cross-reader position mapping and conflict checks |
+| `network/credential.rs` | Windows-only generic credentials scoped to the OPDS endpoint and username |
 | `network_shelf.rs` | Network shelf UI, catalog search/paging, and background request handling |
 | `ui.rs` | Shared semantic colors, key registry helpers, responsive HUD, help, and popup layout |
 | `discreet.rs` | Agent Terminal width calculations and legacy Discreet compatibility helpers |
@@ -98,8 +101,16 @@ version 1 for legacy records:
 
 See [Usage](usage.md#configuration-and-data-paths) for filesystem locations and
 [folder synchronization](usage.md#folder-synchronization) for the external sync
-workflow. OPDS downloads enter the local bookshelf; they do not synchronize
-server reading progress. Passwords stay outside persisted configuration.
+workflow. OPDS imports books. Manual push and opt-in automatic KOSync can
+send progress. Automatic sync runs serially outside the terminal and local
+writer threads. Only the reader loop can apply an opening resume. It starts
+a fresh session checkpoint at that anchor and refreshes the reading screen.
+KOSync reuses the HTTPS network login, with a separate sibling `/kosync`
+endpoint and no redirects. The sampled digest is a wire identifier. A full
+SHA-256 check protects local book identity before exchange. A pull records a
+zero-duration checkpoint at the time of adoption, using the same journal,
+materialization and sidecar path as local reading. Passwords stay outside
+persisted configuration.
 
 ## UI boundaries
 
@@ -177,3 +188,12 @@ or private source paths.
   revisit and in-app deletion (`d`), generating `ReaderEffect::DeleteBookmark` to
   synchronize atomic sidecar deletions and append cloud journal tombstones.
 
+
+### OPDS collections
+
+`network/collections.rs` reads the authenticated shelf and magic shelf
+indices, follows same-origin navigation and resolves stable keys. Only
+the key is stored in network_library.collection. Changing the configured
+server or username clears it. Each TUI refresh replaces its receiver,
+so a slow response from an earlier selection cannot overwrite a later one.
+Scoped merges keep server order and substitute matching local rows.

@@ -95,6 +95,12 @@ impl Default for AgentTypography {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct NetworkLibraryConfig {
+    /// None disables automatic KOSync for existing installations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kosync_interval_seconds: Option<u64>,
+    /// Stable OPDS key only, never a cached title or URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
     pub enabled: bool,
     pub url: Option<String>,
     pub username: Option<String>,
@@ -273,6 +279,23 @@ fn clamp_auto_read_seconds(seconds: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kosync_is_opt_in_and_interval_survives_config_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("configuration.json");
+        let mut config = ReaderConfig::open(path.clone()).unwrap();
+        assert!(config.network_library.kosync_interval_seconds.is_none());
+        config.network_library.kosync_interval_seconds = Some(60);
+        config.save().unwrap();
+        assert_eq!(
+            ReaderConfig::open(path)
+                .unwrap()
+                .network_library
+                .kosync_interval_seconds,
+            Some(60)
+        );
+    }
 
     #[test]
     fn defaults_to_reading_friendly_display_settings() {
