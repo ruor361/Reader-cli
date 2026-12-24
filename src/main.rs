@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -40,7 +40,20 @@ fn run() -> Result<()> {
         // Connection management and remote listing do not need to touch local reading data.
         return run_network_command(&mut config, command);
     }
+    let bare = cli.command.is_none() && cli.file.is_empty() && !config.discreet_mode;
+    if (bare || matches!(cli.command, Some(Command::Setup)))
+        && !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal())
+    {
+        bail!("Run reader setup in an interactive terminal, or use reader --help.");
+    }
     let mut store = Store::open_default()?;
+    if matches!(cli.command, Some(Command::Setup)) || (bare && reader::setup::first_run(&config)) {
+        let Some(connection) = reader::setup::run(&mut config)? else {
+            return Ok(());
+        };
+        refresh_bookshelf(&mut store, &mut config, None)?;
+        return run_bookshelves(&mut store, &mut config, true, Some(connection));
+    }
     if !matches!(
         cli.command,
         Some(Command::Kosync {
@@ -51,6 +64,7 @@ fn run() -> Result<()> {
     }
 
     match cli.command {
+        Some(Command::Setup) => unreachable!("setup handled before journal reconciliation"),
         Some(Command::Import { file, open }) => {
             let entry = import_book_from_cli(&mut store, &config, file)?;
             if open {
@@ -63,7 +77,7 @@ fn run() -> Result<()> {
         }
         Some(Command::Network { command }) => match command {
             Some(command) => run_network_command(&mut config, &command)?,
-            None => run_bookshelves(&mut store, &mut config, true)?,
+            None => run_bookshelves(&mut store, &mut config, true, None)?,
         },
         Some(Command::Refresh { dir }) => {
             refresh_bookshelf(&mut store, &mut config, dir)?;
@@ -71,7 +85,7 @@ fn run() -> Result<()> {
         Some(Command::Shelf { command }) => match command {
             None => {
                 let network = config.network_library.enabled;
-                run_bookshelves(&mut store, &mut config, network)?;
+                run_bookshelves(&mut store, &mut config, network, None)?;
             }
             Some(ShelfCommand::Refresh { dir }) => {
                 refresh_bookshelf(&mut store, &mut config, dir)?;
@@ -198,7 +212,8 @@ fn run() -> Result<()> {
                     .clone();
                 open_book_in_reader(entry, &mut store, &mut config, None)?;
             } else {
-                bail!("Pass a book path or use a subcommand. Try `reader --help`.");
+                let network = config.network_library.enabled;
+                run_bookshelves(&mut store, &mut config, network, None)?;
             }
         }
     }
@@ -386,8 +401,12 @@ fn run_network_command(config: &mut ReaderConfig, command: &NetworkCommand) -> R
     Ok(())
 }
 
-fn run_bookshelves(store: &mut Store, config: &mut ReaderConfig, mut network: bool) -> Result<()> {
-    let mut client = None;
+fn run_bookshelves(
+    store: &mut Store,
+    config: &mut ReaderConfig,
+    mut network: bool,
+    mut client: Option<reader::network::NetworkClient>,
+) -> Result<()> {
     let mut notice = None;
     loop {
         let should_connect =

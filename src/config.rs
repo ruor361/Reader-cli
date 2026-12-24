@@ -95,6 +95,9 @@ impl Default for AgentTypography {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct NetworkLibraryConfig {
+    /// Interactive profiles must not silently inherit another folder's .env.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guided: bool,
     /// None disables automatic KOSync for existing installations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kosync_interval_seconds: Option<u64>,

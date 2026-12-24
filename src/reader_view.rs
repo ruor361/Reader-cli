@@ -1177,6 +1177,10 @@ fn draw_agent_terminal(
         return;
     }
 
+    let target_selection = match &state.overlay {
+        Overlay::Contents(navigator) if in_agent_mode && !state.hidden => Some(navigator),
+        _ => None,
+    };
     let view_height = layout.net_text_height();
     let mut output_area = layout.body;
     let (start, end, total) = state.physical_row_range();
@@ -1341,6 +1345,28 @@ fn draw_agent_terminal(
                 Span::styled(line.to_string(), palette.body()),
             ]));
         }
+    } else if let Some(navigator) = target_selection {
+        output_area.y += 1;
+        output_area.height = output_area.height.saturating_sub(1);
+        let count = state.document.contents.len();
+        if count == 0 {
+            body_lines.push(Line::styled("No targets available", palette.muted()));
+        } else {
+            let target = if navigator.number_input.is_empty() {
+                (navigator.selection + 1).to_string()
+            } else {
+                navigator.number_input.clone()
+            };
+            body_lines.push(Line::from(vec![
+                Span::styled("Target ", palette.body()),
+                Span::styled(target, palette.accent()),
+                Span::styled(format!("/{count}"), palette.muted()),
+            ]));
+            body_lines.push(match &navigator.error {
+                Some(error) => Line::styled(error.clone(), palette.error()),
+                None => Line::styled("j/k or type a number", palette.muted()),
+            });
+        }
     } else {
         output_area = layout.reading_body(state.agent.density, &state.config);
         output_area.y += 1;
@@ -1395,10 +1421,11 @@ fn draw_agent_terminal(
     let mut status_hint = match receipt {
         Some(receipt) => format!("✓ {receipt}"),
         None if command.is_some() => "Enter execute · Esc cancel · Tab complete".to_string(),
+        None if target_selection.is_some() => "Enter apply · Esc cancel".to_string(),
         None if !state.hidden && state.agent.help => "j/k scroll · Esc close".to_string(),
         None => "j/k scroll · : cmd · F12 toggle output".to_string(),
     };
-    if !state.hidden && command.is_none() && !state.agent.help {
+    if state.reading_screen_visible() {
         if let Some(status) = auto_read_status(state, countdown) {
             status_hint.insert_str(0, &format!("{status} · "));
         } else if let Some(notice) = state
@@ -1452,6 +1479,7 @@ fn draw_agent_terminal(
     } else {
         match layout.footer.height {
             0 => Vec::new(),
+            1 if target_selection.is_some() => vec![Line::styled(status_hint, palette.muted())],
             1 => vec![Line::from(prompt_spans)],
             _ => vec![
                 Line::from(prompt_spans),
@@ -1709,6 +1737,81 @@ mod tests {
         let first = terminal.backend().buffer().clone();
         terminal.draw(|f| draw(f, &s)).unwrap();
         assert_eq!(&first, terminal.backend().buffer());
+    }
+
+    #[test]
+    fn agent_numbered_jump_preserves_exact_anchor_and_hides_metadata() {
+        use crate::book::TextPosition;
+        use crate::reader_input::action_for_key;
+        use crate::reader_state::{ReaderAction, ReaderEffect};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (width, height) in [(80, 24), (42, 10)] {
+            let mut state = pdf_state();
+            let target = TextPosition::new(1, 7);
+            state.document.contents[1].target = target;
+            state.resize(width, height);
+            state.update(ReaderAction::ToggleDiscreet);
+            let press = |state: &mut ReaderState, code| {
+                state.update(action_for_key(
+                    KeyEvent::new(code, KeyModifiers::NONE),
+                    state,
+                ))
+            };
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let start = state.position;
+            state.update(ReaderAction::ToggleAutoRead);
+            press(&mut state, KeyCode::Char('t'));
+            assert!(!state.reading_screen_visible());
+            assert_eq!(
+                state.auto_read_action(Instant::now() + std::time::Duration::from_secs(300)),
+                None
+            );
+
+            press(&mut state, KeyCode::Char('/'));
+            press(&mut state, KeyCode::Char('9'));
+            assert!(press(&mut state, KeyCode::Enter).is_empty());
+            assert_eq!(state.position, start);
+            assert!(matches!(state.overlay, Overlay::Contents(_)));
+            press(&mut state, KeyCode::Backspace);
+            press(&mut state, KeyCode::Down);
+            terminal.draw(|f| draw(f, &state)).unwrap();
+            let screen = format!("{}", terminal.backend());
+            assert!(screen.contains("Target 2/2"), "{screen}");
+            assert!(screen.contains("Enter apply"), "{screen}");
+            for secret in [
+                "Nested topic",
+                "Introduction",
+                "Manual",
+                "manual.pdf",
+                "first PDF page",
+            ] {
+                assert!(!screen.contains(secret), "{screen}");
+            }
+
+            press(&mut state, KeyCode::F(12));
+            terminal.draw(|f| draw(f, &state)).unwrap();
+            assert!(!format!("{}", terminal.backend()).contains("Target 2/2"));
+            press(&mut state, KeyCode::F(12));
+            assert_eq!(state.position, start);
+            assert!(matches!(state.overlay, Overlay::None));
+
+            press(&mut state, KeyCode::Char(':'));
+            for ch in "jump".chars() {
+                press(&mut state, KeyCode::Char(ch));
+            }
+            press(&mut state, KeyCode::Enter);
+            press(&mut state, KeyCode::Char('2'));
+            let effects = press(&mut state, KeyCode::Enter);
+            assert!(matches!(
+                effects.as_slice(),
+                [ReaderEffect::SaveProgress(progress)] if progress.position == target
+            ));
+            assert_eq!(state.position, target);
+            assert!(state.reading_screen_visible());
+            state.resize(width + 5, height + 2);
+            assert_eq!(state.position, target);
+        }
     }
 
     #[test]

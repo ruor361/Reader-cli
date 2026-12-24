@@ -393,7 +393,7 @@ impl ReaderState {
                 return Vec::new();
             }
         }
-        if self.config.discreet_mode && !action_is_available_in_discreet(action) {
+        if self.config.discreet_mode && !action_is_available_in_discreet(action, &self.overlay) {
             self.notify("Unavailable in discreet mode", NotificationKind::Info);
             return Vec::new();
         }
@@ -507,6 +507,7 @@ impl ReaderState {
                 Vec::new()
             }
             ReaderAction::OpenContents => {
+                self.agent.receipt = None;
                 self.overlay = Overlay::Contents(ContentsNavigator {
                     selection: contents_selection_for_position(
                         &self.document,
@@ -806,6 +807,7 @@ impl ReaderState {
                 if let Some(&selection) = if end { visible.last() } else { visible.first() } {
                     navigator.selection = selection;
                     navigator.number_input.clear();
+                    navigator.error = None;
                 }
                 Vec::new()
             }
@@ -1074,13 +1076,22 @@ impl ReaderState {
                 let visible = visible_contents(&self.document, navigator);
                 if visible.contains(&navigator.selection) {
                     let selection = navigator.selection;
-                    let entry = self.document.contents[selection].clone();
-                    self.jump_to_position(entry.target);
+                    let target = self.document.contents[selection].target;
+                    self.agent.view.context_rows = 0;
+                    self.jump_to_position(target);
                     self.overlay = Overlay::None;
-                    self.notify(
-                        format!("Jumped to contents {}: {}", selection + 1, entry.title),
-                        NotificationKind::Success,
-                    );
+                    if self.config.discreet_mode {
+                        self.agent.record_read(ReadDirection::Current);
+                    } else {
+                        self.notify(
+                            format!(
+                                "Jumped to contents {}: {}",
+                                selection + 1,
+                                self.document.contents[selection].title
+                            ),
+                            NotificationKind::Success,
+                        );
+                    }
                     return vec![ReaderEffect::SaveProgress(self.current_progress())];
                 }
                 if let Overlay::Contents(navigator) = &mut self.overlay {
@@ -1300,7 +1311,19 @@ fn paginate_for_config(
     paginate_document(document, viewport.width, content_height, config, position)
 }
 
-fn action_is_available_in_discreet(action: ReaderAction) -> bool {
+fn action_is_available_in_discreet(action: ReaderAction, overlay: &Overlay) -> bool {
+    if matches!(overlay, Overlay::Contents(_))
+        && matches!(
+            action,
+            ReaderAction::Move(_)
+                | ReaderAction::Confirm
+                | ReaderAction::Cancel
+                | ReaderAction::Backspace
+                | ReaderAction::Input('0'..='9')
+        )
+    {
+        return true;
+    }
     matches!(
         action,
         ReaderAction::None
@@ -1312,6 +1335,7 @@ fn action_is_available_in_discreet(action: ReaderAction) -> bool {
             | ReaderAction::AdvanceAutoRead
             | ReaderAction::JumpStart
             | ReaderAction::JumpEnd
+            | ReaderAction::OpenContents
             | ReaderAction::ToggleDiscreet
             | ReaderAction::ToggleHidden
             | ReaderAction::AddBookmark

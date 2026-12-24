@@ -33,6 +33,8 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Set up CWA, local downloads and progress sync, then open the shelf.
+    Setup,
     /// Import one book into the managed bookshelf.
     #[command(name = "import", visible_alias = "add")]
     Import {

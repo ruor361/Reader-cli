@@ -58,12 +58,15 @@ struct ConnectionSettings {
 }
 
 impl ConnectionSettings {
-    fn load(configured: Option<&Path>) -> Result<Self> {
+    fn load(configured: Option<&Path>, guided: bool) -> Result<Self> {
         if let Some(path) = std::env::var_os("READER_ENV_FILE") {
             return Self::from_path(Path::new(&path));
         }
         if let Some(path) = configured {
             return Self::from_path(path);
+        }
+        if guided {
+            return Ok(Self::default());
         }
         let local = std::env::current_dir()?.join(".env");
         if local.is_file() {
@@ -180,7 +183,7 @@ fn without_trailing_commas(text: &str) -> String {
 
 impl NetworkClient {
     pub fn new(config: &NetworkLibraryConfig) -> Result<Self> {
-        let settings = ConnectionSettings::load(config.env_file.as_deref())?;
+        let settings = ConnectionSettings::load(config.env_file.as_deref(), config.guided)?;
         let address = std::env::var("READER_NETWORK_URL")
             .ok()
             .or(settings.url)
@@ -281,7 +284,6 @@ impl NetworkClient {
         Ok(())
     }
 
-    #[cfg(windows)]
     fn configured_user(&self) -> Result<&str> {
         self.require_https()?;
         self.login_username
@@ -290,6 +292,79 @@ impl NetworkClient {
                 !s.trim().is_empty() && !s.contains(':') && !s.chars().any(char::is_control)
             })
             .context("Configure a network username first.")
+    }
+
+    /// Verify the exact destination shown in the form. Do not let a shell
+    /// override redirect a password or make the saved identity misleading.
+    pub(crate) fn setup_login(
+        config: &NetworkLibraryConfig,
+        password: String,
+        remember: bool,
+    ) -> Result<Self> {
+        let mut client = Self::new(config)?;
+        let user = client.configured_user()?.to_owned();
+        if Some(client.base.as_str()) != config.url.as_deref()
+            || Some(user.as_str()) != config.username.as_deref()
+            || client.login_password.is_some()
+        {
+            bail!("请先移除冲突的 READER_NETWORK_* 或 READER_ENV_FILE 环境变量。");
+        }
+        let password = if password.is_empty() && remember {
+            #[cfg(windows)]
+            {
+                credential::read(&client.base, &user)?.context("首次登录请填写密码。")?
+            }
+            #[cfg(not(windows))]
+            {
+                bail!("请填写密码。")
+            }
+        } else {
+            password
+        };
+        if password.is_empty() {
+            bail!("请填写密码。");
+        }
+        client.credentials = Some((user, password));
+        client.verify_login(config.kosync_interval_seconds.is_some())?;
+        Ok(client)
+    }
+
+    fn verify_login(&self, sync: bool) -> Result<()> {
+        self.page(self.base.clone())
+            .context("OPDS login check failed")?;
+        if sync {
+            crate::kosync::Client::verify(self).context("KOSync login check failed")?;
+        }
+        Ok(())
+    }
+
+    /// Commit the credential only after verification. Restore any prior entry
+    /// if the atomic config write fails. Keep other users' entries untouched.
+    pub(crate) fn save_setup(&self, config: &crate::ReaderConfig, remember: bool) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let (user, password) = self.credentials.as_ref().context("Missing login")?;
+            let old = credential::read(&self.base, user)?;
+            let wanted = remember.then_some(password);
+            if old.as_ref() != wanted {
+                match wanted {
+                    Some(value) => credential::write(&self.base, user, value)?,
+                    None => credential::forget(&self.base, user)?,
+                }
+                if let Err(err) = config.save() {
+                    match old {
+                        Some(value) => credential::write(&self.base, user, &value),
+                        None => credential::forget(&self.base, user),
+                    }
+                    .context("Cannot restore the previous credential after config save failed")?;
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = remember;
+        config.save()
     }
 
     #[cfg(windows)]
@@ -312,11 +387,7 @@ impl NetworkClient {
             bail!("Login cancelled.");
         }
         self.credentials = Some((user, password));
-        self.page(self.base.clone())
-            .context("OPDS login check failed")?;
-        if verify_sync {
-            crate::kosync::Client::verify(&self)?;
-        }
+        self.verify_login(verify_sync)?;
         if !check {
             let (user, password) = self.credentials.as_ref().context("Missing login")?;
             credential::write(&self.base, user, password)?;

@@ -17,6 +17,7 @@ mod reader_state;
 mod reader_view;
 mod reader_writer;
 pub mod reading_data;
+pub mod setup;
 pub mod shelf;
 pub mod storage;
 pub mod tui;

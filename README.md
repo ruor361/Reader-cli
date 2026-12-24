@@ -60,7 +60,13 @@ The executable is `target/release/reader` on Unix or
 
 ## Quick start
 
-Create a book folder first, then configure it as the managed bookshelf:
+For guided CWA setup, run `reader setup` from an interactive terminal.
+A new profile also opens the wizard on first launch with `reader`.
+Check the HTTPS server and username, press Enter, enter your password and
+press Enter again. Reader verifies the connection, creates the local folder
+and opens the shelf. See [setup options](doc/usage.md#guided-setup).
+
+For a local-only library, create a book folder and configure it directly:
 
 ```sh
 mkdir Books

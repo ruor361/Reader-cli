@@ -410,6 +410,16 @@ pub(crate) const DISCREET_BINDINGS: &[KeyBinding<ReadingCommand>] = &[
     FASTER_AUTO_READ_BINDING,
     SLOWER_AUTO_READ_BINDING,
     KeyBinding {
+        command: ReadingCommand::Contents,
+        chords: CONTENTS_KEYS,
+        keys: "t",
+        hud_keys: "t",
+        label: "Jump to a numbered entry",
+        short_label: "Jump",
+        show_in_hud: true,
+        hud_priority: 0,
+    },
+    KeyBinding {
         command: ReadingCommand::Bookmark,
         chords: BOOKMARK_KEYS,
         keys: "b",
@@ -546,6 +556,7 @@ pub(crate) const LOCAL_COMMANDS: &[(&str, ReaderAction)] = &[
     ("prev", ReaderAction::PreviousScreen),
     ("down", ReaderAction::ScrollLines(2)),
     ("up", ReaderAction::ScrollLines(-2)),
+    ("jump", ReaderAction::OpenContents),
     ("checkpoint", ReaderAction::AddBookmark),
     ("density", ReaderAction::ToggleDensity),
     ("lines", ReaderAction::SetAgentLines(None)),
@@ -590,6 +601,9 @@ pub(crate) fn action_for_key(key: KeyEvent, state: &ReaderState) -> ReaderAction
                 _ => ReaderAction::None,
             };
         }
+        if matches!(state.overlay, Overlay::Contents(_)) {
+            return contents_action(key, false, false);
+        }
         return command_for(DISCREET_BINDINGS, key)
             .map(command_action)
             .or_else(|| {
@@ -626,7 +640,7 @@ pub(crate) fn action_for_key(key: KeyEvent, state: &ReaderState) -> ReaderAction
             KeyCode::Char('d') => ReaderAction::DeleteBookmark,
             _ => ReaderAction::None,
         },
-        Overlay::Contents(navigator) => contents_action(key, navigator.filter_active),
+        Overlay::Contents(navigator) => contents_action(key, navigator.filter_active, true),
         Overlay::Metadata => match key.code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('M') => ReaderAction::Confirm,
             _ => ReaderAction::None,
@@ -687,7 +701,7 @@ fn text_input_action(key: KeyEvent) -> ReaderAction {
     }
 }
 
-fn contents_action(key: KeyEvent, filter_active: bool) -> ReaderAction {
+fn contents_action(key: KeyEvent, filter_active: bool, allow_filter: bool) -> ReaderAction {
     match key.code {
         KeyCode::Esc => ReaderAction::Cancel,
         KeyCode::Enter => ReaderAction::Confirm,
@@ -698,10 +712,13 @@ fn contents_action(key: KeyEvent, filter_active: bool) -> ReaderAction {
         KeyCode::PageDown => ReaderAction::Move(10),
         KeyCode::Home => ReaderAction::JumpStart,
         KeyCode::End => ReaderAction::JumpEnd,
-        KeyCode::Char('/') if !filter_active => ReaderAction::StartFilter,
+        KeyCode::Char('/') if allow_filter && !filter_active => ReaderAction::StartFilter,
         KeyCode::Char('k') if !filter_active => ReaderAction::Move(-1),
         KeyCode::Char('j') if !filter_active => ReaderAction::Move(1),
-        KeyCode::Char(ch) if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT => {
+        KeyCode::Char(ch)
+            if (allow_filter || ch.is_ascii_digit())
+                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+        {
             ReaderAction::Input(ch)
         }
         _ => ReaderAction::None,
@@ -886,6 +903,7 @@ mod tests {
             (KeyCode::Char('j'), ReaderAction::ScrollLines(2)),
             (KeyCode::Char('k'), ReaderAction::ScrollLines(-2)),
             (KeyCode::Char('a'), ReaderAction::ToggleAutoRead),
+            (KeyCode::Char('t'), ReaderAction::OpenContents),
             (KeyCode::Char('b'), ReaderAction::AddBookmark),
             (KeyCode::Char('p'), ReaderAction::ToggleDiscreet),
             (KeyCode::Char('q'), ReaderAction::Exit),
@@ -900,7 +918,6 @@ mod tests {
 
         for code in [
             KeyCode::Char('g'),
-            KeyCode::Char('t'),
             KeyCode::Char('/'),
             KeyCode::Char('M'),
             KeyCode::Char('n'),

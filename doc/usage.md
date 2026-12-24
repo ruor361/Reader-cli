@@ -11,6 +11,8 @@ spaces. Commands below use an installed `reader`; from source, replace it with
 
 ```text
 reader --help
+reader
+reader setup
 reader <file>
 reader import <file> [--open]
 reader add <file> [--open]
@@ -45,7 +47,9 @@ reader export [book-id-or-title] [--format json|csv] [--output <file>]
 `add` aliases `import`; `shelf refresh` is the older spelling of `refresh`.
 `import` opens the book only with `--open`; a direct file open imports and then
 starts reading. `resume` opens the most recently recorded book. Bare `reader`
-requires a file or subcommand; use `reader shelf` for the interactive home.
+opens guided setup on a new interactive profile and the shelf on a configured
+profile. Agent mode retains its resume behavior. Use `reader shelf` to go
+straight to the bookshelf without running setup.
 
 Book selection accepts an exact ID, a unique ID prefix, or a case-insensitive
 title substring. Ambiguous selections fail. Bookmark IDs accept unique prefixes.
@@ -182,6 +186,9 @@ In Agent Terminal mode:
   - CLI: `reader --agent-lines <N> <FILE>` (or `--discreet-lines <N>`) reserves a specific number of rows above the response.
   - Interactive: Type `:lines <N>` to adjust the activity area, or `:lines auto` to size it from the terminal height.
   - Persistent: Save `agent_lines` in `configuration.json`.
+- Press `t` or enter `:jump` to jump to a numbered entry from the table of
+  contents. Type its number or use `j`/`k` or the arrow keys to select it.
+  Press `Enter` to jump or `Esc` to cancel. The selector shows entry numbers only.
 - Press `F12` to show simulated command output in the response area. The session banner, activity, and footer keep their positions. Press `F12` again to restore the exact reading position.
 - **Controls**: `j`/`k` scroll 2 lines, `Space`/`PageDown` screen forward with visual overlap, `b` saves checkpoint, `v` toggles density (`Comfortable` / `Inspect`), `:` opens command prompt (`:density`, `:lines`, `:checkpoint`, `:fold`, `:normal`, `:help`, `:quit`).
 
@@ -434,6 +441,37 @@ contains placeholders only. Reader does not print file contents or passwords.
 
 Libraries from older local builds may contain `Mobi` records. Those records and
 their reading data are preserved; opening MOBI files still requires conversion.
+
+### Guided setup
+
+Run `reader setup` to configure a CWA account in a terminal. The form starts
+on the username. Check the destination before entering a password. Type to
+replace a prefilled value, press Enter to advance to the password, then Enter
+to verify, save and open the shelf. Tab or the arrow keys move between
+fields. Use Left/Right or Space on toggles and the shelf selector. Ctrl+U
+clears a field. Esc or Ctrl+C cancels before saving.
+
+New profiles default to the home CWA server, user `ruo`, `~/Books`, the
+Highly Rated shelf and automatic progress sync every 60 seconds, on open and
+on exit. The interval accepts 10–86400 seconds. Choose New or All instead,
+or press b after setup to select an ordinary or magic shelf. If the selected
+shelf is unavailable or the high-rating match is ambiguous, setup selects
+the newest 50. Setup creates missing directories and refreshes the local
+shelf. Use a dedicated book folder because refresh reconciles sidecars.
+
+On Windows, saving the login is checked by default. A blank password reuses
+the credential already saved for that endpoint and username. Unchecking
+the box removes that account's saved password on successful setup. Other
+platforms use a session-only password. Login is checked against OPDS and,
+when enabled, KOSync before any settings are saved. Changing the server or
+account clears typed passwords. Existing local reading history is shared
+within the same OS profile, so use separate OS profiles for different readers.
+
+The wizard replaces any saved credential-file path and turns off automatic
+discovery of nearby `.env` files for the configured profile. Explicit
+`READER_ENV_FILE`, `--env-file` and process overrides still apply. Remove
+conflicting overrides before using the wizard. The manual commands below
+remain available for script-based configuration.
 
 ### Remember a login on Windows
 

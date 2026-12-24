@@ -15,6 +15,7 @@ All paths in this table are relative to `src/`.
 | `main.rs` | CLI dispatch, shared book-opening flow, refresh reports, search output, and JSON/CSV export |
 | `lib.rs` | Module declarations and public re-exports |
 | `cli.rs` | Clap commands, arguments, and export-format definitions |
+| `setup.rs` | Interactive first-run form, draft validation, background login and initial CWA selection |
 | `book.rs` | EPUB/TXT/PDF loading, metadata/contents, content hashing, Unicode positions, metrics, and search |
 | `bookshelf.rs` | Managed import, deduplication, portable sidecars, and recursive refresh |
 | `storage.rs` | Versioned local library, stable progress/bookmarks, selection, recency, and migrations |
