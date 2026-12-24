@@ -1,7 +1,7 @@
 //! Serial background KOSync for one open book. The UI remains the sole owner
 //! of live position and the local writer remains independent of the network.
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
@@ -26,6 +26,8 @@ struct Job {
     position: TextPosition,
     opening: bool,
     final_save: bool,
+    /// Unix seconds when this position was written locally, when known.
+    local_ts: Option<f64>,
 }
 
 pub(crate) struct AutoSync {
@@ -35,6 +37,18 @@ pub(crate) struct AutoSync {
     due: Instant,
     busy: bool,
     moved: bool,
+    saved_ts: Option<f64>,
+    last_move: Option<f64>,
+}
+
+fn unix_seconds(time: SystemTime) -> Option<f64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs_f64())
+}
+
+fn now_seconds() -> f64 {
+    unix_seconds(SystemTime::now()).unwrap_or(0.0)
 }
 
 impl AutoSync {
@@ -54,19 +68,23 @@ impl AutoSync {
         let mut entry = book.clone();
         let mut last_synced = None;
         let mut expected = None;
+        let saved_ts = book.progress_updated.and_then(unix_seconds);
         let sync = Self::spawn(
             Duration::from_secs(seconds.clamp(10, 86400)),
             entry.progress.position,
+            saved_ts,
             move |job| {
                 entry.progress.position = job.position;
                 let comparison = client.compare(&entry)?;
-                let decision = decide(&entry, &comparison, job.opening, last_synced)?;
+                let decision = decide(&entry, &comparison, job.opening, last_synced, job.local_ts)?;
                 if decision != Update::Unchanged && diverged(&expected, comparison.remote.as_ref())
                 {
                     return Ok(Update::Conflict);
                 }
                 expected = Some(if decision == Update::Sent {
-                    client.push(&comparison, false)?;
+                    // decide() already gated this push; force is required for
+                    // last-writer-wins uploads the remote is ahead of.
+                    client.push(&comparison, true)?;
                     Some(comparison.local)
                 } else {
                     comparison.remote
@@ -83,6 +101,7 @@ impl AutoSync {
     fn spawn(
         interval: Duration,
         initial: TextPosition,
+        initial_ts: Option<f64>,
         mut exchange: impl FnMut(Job) -> Result<Update> + Send + 'static,
     ) -> Result<Self> {
         let (jobs, rx) = mpsc::sync_channel::<Job>(1);
@@ -112,6 +131,7 @@ impl AutoSync {
             position: initial,
             opening: true,
             final_save: false,
+            local_ts: initial_ts,
         })?;
         Ok(Self {
             jobs,
@@ -120,11 +140,18 @@ impl AutoSync {
             due: Instant::now() + interval,
             busy: true,
             moved: false,
+            saved_ts: initial_ts,
+            last_move: None,
         })
     }
 
     pub fn moved(&mut self) {
         self.moved = true;
+        self.last_move = Some(now_seconds());
+    }
+
+    fn job_ts(&self) -> Option<f64> {
+        self.last_move.or(self.saved_ts)
     }
 
     pub fn poll(&mut self, now: Instant, pos: TextPosition, can_resume: bool) -> Option<Update> {
@@ -146,6 +173,7 @@ impl AutoSync {
                     position: pos,
                     opening: false,
                     final_save: false,
+                    local_ts: self.job_ts(),
                 })
                 .is_ok();
         }
@@ -172,6 +200,7 @@ impl AutoSync {
                 position: pos,
                 opening: false,
                 final_save: true,
+                local_ts: self.job_ts(),
             })
             .is_err()
         {
@@ -199,6 +228,7 @@ fn decide(
     cmp: &Comparison,
     opening: bool,
     last_synced: Option<TextPosition>,
+    local_ts: Option<f64>,
 ) -> Result<Update> {
     let position = book.progress.position;
     if let Some(remote) = &cmp.remote {
@@ -207,6 +237,22 @@ fn decide(
             || (book.format == BookFormat::Pdf && target.section_index == position.section_index)
         {
             return Ok(Update::Unchanged);
+        }
+        if let (Some(remote_ts), Some(local_ts)) = (remote.timestamp, local_ts) {
+            // Last-writer-wins on write time: a newer remote resumes or reports
+            // ahead; a newer local position is pushed even when the remote
+            // percentage is further along.
+            if remote_ts > local_ts {
+                return Ok(if opening {
+                    Update::Resume(target)
+                } else {
+                    Update::Ahead
+                });
+            }
+            if position == TextPosition::default() || last_synced == Some(position) {
+                return Ok(Update::Unchanged);
+            }
+            return Ok(Update::Sent);
         }
         if target > position {
             return Ok(if opening {
@@ -243,10 +289,14 @@ mod tests {
             .clone()
     }
     fn state(at: usize) -> Snapshot {
+        state_at(at, None)
+    }
+    fn state_at(at: usize, timestamp: Option<f64>) -> Snapshot {
         Snapshot {
             document: "sample".into(),
             progress: format!("p{at}"),
             percentage: at as f64 / 100.0,
+            timestamp,
         }
     }
     #[test]
@@ -256,23 +306,109 @@ mod tests {
             local: state(0),
             remote: None,
         };
-        assert_eq!(decide(&entry, &cmp, true, None).unwrap(), Update::Unchanged);
+        assert_eq!(
+            decide(&entry, &cmp, true, None, None).unwrap(),
+            Update::Unchanged
+        );
         cmp.remote = Some(state(55));
         assert_eq!(
-            decide(&entry, &cmp, true, None).unwrap(),
+            decide(&entry, &cmp, true, None, None).unwrap(),
             Update::Resume(TextPosition::new(0, 55))
         );
-        assert_eq!(decide(&entry, &cmp, false, None).unwrap(), Update::Ahead);
+        assert_eq!(
+            decide(&entry, &cmp, false, None, None).unwrap(),
+            Update::Ahead
+        );
         cmp.local = state(75);
         entry.progress = Progress::new(TextPosition::new(0, 75));
-        assert_eq!(decide(&entry, &cmp, false, None).unwrap(), Update::Sent);
         assert_eq!(
-            decide(&entry, &cmp, false, Some(entry.progress.position)).unwrap(),
+            decide(&entry, &cmp, false, None, None).unwrap(),
+            Update::Sent
+        );
+        assert_eq!(
+            decide(&entry, &cmp, false, Some(entry.progress.position), None).unwrap(),
             Update::Unchanged
         );
         cmp.remote = Some(state(75));
         assert_eq!(
-            decide(&entry, &cmp, false, None).unwrap(),
+            decide(&entry, &cmp, false, None, None).unwrap(),
+            Update::Unchanged
+        );
+    }
+
+    #[test]
+    fn newer_remote_timestamp_resumes_on_open_and_reports_ahead() {
+        let mut entry = book();
+        entry.progress = Progress::new(TextPosition::new(0, 40));
+        let mut remote = state_at(55, Some(200.0));
+        remote.progress = "reader-v2-0-55".into();
+        let mut cmp = Comparison {
+            local: state(40),
+            remote: Some(remote),
+        };
+        assert_eq!(
+            decide(&entry, &cmp, true, None, Some(100.0)).unwrap(),
+            Update::Resume(TextPosition::new(0, 55))
+        );
+        assert_eq!(
+            decide(&entry, &cmp, false, None, Some(100.0)).unwrap(),
+            Update::Ahead
+        );
+        cmp.remote.as_mut().unwrap().timestamp = Some(50.0);
+        assert_eq!(
+            decide(&entry, &cmp, true, None, Some(100.0)).unwrap(),
+            Update::Sent
+        );
+    }
+
+    #[test]
+    fn newer_local_timestamp_pushes_despite_remote_percentage_ahead() {
+        let mut entry = book();
+        entry.progress = Progress::new(TextPosition::new(0, 40));
+        // Remote claims 55% but was written before the local 40% position.
+        let remote = state_at(55, Some(100.0));
+        let cmp = Comparison {
+            local: state(40),
+            remote: Some(remote),
+        };
+        assert_eq!(
+            decide(&entry, &cmp, false, None, Some(200.0)).unwrap(),
+            Update::Sent
+        );
+        assert_eq!(
+            decide(&entry, &cmp, true, None, Some(200.0)).unwrap(),
+            Update::Sent
+        );
+        assert_eq!(
+            decide(
+                &entry,
+                &cmp,
+                false,
+                Some(entry.progress.position),
+                Some(200.0)
+            )
+            .unwrap(),
+            Update::Unchanged
+        );
+        // A default position is never pushed, even when newer.
+        entry.progress = Progress::default();
+        assert_eq!(
+            decide(&entry, &cmp, false, None, Some(200.0)).unwrap(),
+            Update::Unchanged
+        );
+    }
+
+    #[test]
+    fn equal_positions_stay_unchanged_before_timestamp_checks() {
+        let mut entry = book();
+        entry.progress = Progress::new(TextPosition::new(0, 55));
+        let remote = state_at(55, Some(999.0));
+        let cmp = Comparison {
+            local: state(55),
+            remote: Some(remote),
+        };
+        assert_eq!(
+            decide(&entry, &cmp, true, None, Some(1.0)).unwrap(),
             Update::Unchanged
         );
     }
@@ -291,7 +427,7 @@ mod tests {
     fn timer_respects_interval_retries_and_flushes_latest_position() {
         let start = TextPosition::new(0, 10);
         let mut n = 0;
-        let mut sync = AutoSync::spawn(Duration::from_secs(60), start, move |job| {
+        let mut sync = AutoSync::spawn(Duration::from_secs(60), start, None, move |job| {
             n += 1;
             match n {
                 1 => {
@@ -337,9 +473,30 @@ mod tests {
         }
     }
     #[test]
+    fn moved_marks_local_write_time_for_later_jobs() {
+        let pos = TextPosition::new(0, 0);
+        let (tx, rx) = mpsc::channel();
+        let mut sync = AutoSync::spawn(Duration::from_secs(60), pos, Some(100.0), move |job| {
+            tx.send((job.opening, job.local_ts)).unwrap();
+            Ok(Update::Unchanged)
+        })
+        .unwrap();
+        let t = Instant::now();
+        assert_eq!(wait(&mut sync, t, pos), Update::Unchanged);
+        assert_eq!(rx.try_recv().unwrap(), (true, Some(100.0)));
+        sync.moved();
+        assert_eq!(
+            wait(&mut sync, t + Duration::from_secs(61), pos),
+            Update::Unchanged
+        );
+        let ts = rx.try_recv().unwrap().1;
+        assert!(ts.is_some_and(|ts| ts > 100.0));
+    }
+
+    #[test]
     fn delayed_open_never_overrides_user_navigation() {
         let pos = TextPosition::new(0, 0);
-        let mut sync = AutoSync::spawn(Duration::from_secs(60), pos, |_| {
+        let mut sync = AutoSync::spawn(Duration::from_secs(60), pos, None, |_| {
             Ok(Update::Resume(TextPosition::new(0, 80)))
         })
         .unwrap();

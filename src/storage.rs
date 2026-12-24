@@ -49,6 +49,10 @@ pub struct LibraryBook {
     pub content_metrics: ContentMetrics,
     #[serde(default)]
     pub progress: Progress,
+    /// When the stored position was last written locally or adopted from a
+    /// synced reading event. Drives last-writer-wins KOSync decisions.
+    #[serde(default)]
+    pub progress_updated: Option<SystemTime>,
     #[serde(default)]
     pub last_opened: Option<SystemTime>,
     #[serde(default)]
@@ -256,6 +260,7 @@ impl Store {
             format: document.format,
             content_metrics,
             progress: Progress::default(),
+            progress_updated: None,
             last_opened: None,
             missing: false,
             bookmarks: Vec::new(),
@@ -309,7 +314,11 @@ impl Store {
             }
             restored.parser_version = crate::book::CURRENT_PARSER_VERSION;
         }
-        book.progress = Progress::new(book.content_metrics.clamp(restored.progress.position));
+        let restored_position = book.content_metrics.clamp(restored.progress.position);
+        if book.progress.position != restored_position {
+            book.progress_updated = restored.progress_updated;
+        }
+        book.progress = Progress::new(restored_position);
         book.bookmarks = restored
             .bookmarks
             .into_iter()
@@ -346,8 +355,11 @@ impl Store {
         };
 
         if legacy.last_opened > current.last_opened {
-            current.progress =
-                Progress::new(current.content_metrics.clamp(legacy.progress.position));
+            let position = current.content_metrics.clamp(legacy.progress.position);
+            if current.progress.position != position {
+                current.progress_updated = legacy.progress_updated;
+            }
+            current.progress = Progress::new(position);
             current.last_opened = legacy.last_opened;
         }
         if current.author.is_none() {
@@ -470,7 +482,11 @@ impl Store {
             .iter_mut()
             .find(|book| book.id == book_id)
         {
-            book.progress = Progress::new(book.content_metrics.clamp(progress.position));
+            let position = book.content_metrics.clamp(progress.position);
+            if book.progress.position != position {
+                book.progress_updated = Some(SystemTime::now());
+            }
+            book.progress = Progress::new(position);
             book.missing = false;
         }
     }
@@ -491,6 +507,9 @@ impl Store {
         };
         let progress = Progress::new(book.content_metrics.clamp(progress.position));
         let changed = book.progress != progress || book.last_opened != Some(last_opened);
+        if book.progress != progress {
+            book.progress_updated = Some(last_opened);
+        }
         book.progress = progress;
         book.last_opened = Some(last_opened);
         changed
@@ -787,6 +806,7 @@ fn migrate_legacy_book(legacy: LegacyLibraryBook) -> LibraryBook {
         format: legacy.format,
         content_metrics: metrics,
         progress,
+        progress_updated: None,
         last_opened: legacy.last_opened,
         missing: legacy.missing,
         bookmarks,
@@ -966,6 +986,43 @@ mod tests {
         assert_eq!(book.progress, progress);
         assert_eq!(book.bookmarks[0].position, progress.position);
         assert_eq!(loaded.library.schema_version, LIBRARY_SCHEMA_VERSION);
+        assert!(book.progress_updated.is_some());
+    }
+
+    #[test]
+    fn progress_updated_only_moves_when_position_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.txt");
+        std::fs::write(&path, "alpha beta gamma delta").unwrap();
+        let document = document("book", "Book", path.clone());
+        let mut store = Store::open(dir.path().join("library.json")).unwrap();
+        store.add_book(&document, &path).unwrap();
+        assert!(store.book_by_id("book").unwrap().progress_updated.is_none());
+
+        store.set_progress("book", Progress::new(TextPosition::new(0, 5)));
+        let first = store.book_by_id("book").unwrap().progress_updated;
+        assert!(first.is_some());
+        store.set_progress("book", Progress::new(TextPosition::new(0, 5)));
+        assert_eq!(store.book_by_id("book").unwrap().progress_updated, first);
+        let past = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        store.apply_synced_progress("book", Progress::new(TextPosition::new(0, 3)), past);
+        store.set_progress("book", Progress::new(TextPosition::new(0, 9)));
+        assert!(store.book_by_id("book").unwrap().progress_updated > Some(past));
+    }
+
+    #[test]
+    fn synced_progress_adopts_event_write_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.txt");
+        std::fs::write(&path, "alpha beta gamma delta").unwrap();
+        let document = document("book", "Book", path.clone());
+        let mut store = Store::open(dir.path().join("library.json")).unwrap();
+        store.add_book(&document, &path).unwrap();
+        let event_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        store.apply_synced_progress("book", Progress::new(TextPosition::new(0, 7)), event_time);
+        let book = store.book_by_id("book").unwrap();
+        assert_eq!(book.progress_updated, Some(event_time));
+        assert_eq!(book.last_opened, Some(event_time));
     }
 
     #[test]

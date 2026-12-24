@@ -343,6 +343,8 @@ struct PortableBookState {
     #[serde(default)]
     progress: Progress,
     #[serde(default)]
+    progress_updated: Option<std::time::SystemTime>,
+    #[serde(default)]
     last_opened: Option<std::time::SystemTime>,
     #[serde(default)]
     bookmarks: Vec<Bookmark>,
@@ -363,6 +365,7 @@ impl From<&LibraryBook> for PortableBookState {
             format: book.format,
             content_metrics: book.content_metrics.clone(),
             progress: book.progress,
+            progress_updated: book.progress_updated,
             last_opened: book.last_opened,
             bookmarks: book.bookmarks.clone(),
             parser_version: book.parser_version,
@@ -382,6 +385,7 @@ impl PortableBookState {
             format: self.format,
             content_metrics: self.content_metrics,
             progress: self.progress,
+            progress_updated: self.progress_updated,
             last_opened: self.last_opened,
             missing: false,
             bookmarks: self.bookmarks,
@@ -707,6 +711,7 @@ mod tests {
                 section_char_counts: vec![10],
             },
             progress: crate::storage::Progress::default(),
+            progress_updated: None,
             last_opened: None,
             missing: false,
             bookmarks: Vec::new(),

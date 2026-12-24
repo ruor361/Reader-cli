@@ -119,6 +119,10 @@ struct Snapshot {
     document: String,
     progress: String,
     percentage: f64,
+    /// CWA reports the remote write time as unix seconds. Missing on records
+    /// written by non-standard servers; callers fall back to percentage order.
+    #[serde(default)]
+    timestamp: Option<f64>,
 }
 
 impl Snapshot {
@@ -156,6 +160,7 @@ impl Snapshot {
             document,
             progress,
             percentage,
+            timestamp: None,
         })
     }
 

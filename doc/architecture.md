@@ -30,7 +30,7 @@ All paths in this table are relative to `src/`.
 | `tui.rs` | Reader event loop, effect execution, resize handling, sessions, and persistence |
 | `shelf.rs` | Local shelf, import/search/sort/removal, network switching, and `ShelfOutcome` |
 | `network.rs` | OPDS requests/parsing, authentication, URL/certificate checks, and validated download/import |
-| `kosync/auto.rs` | Per-book worker, periodic scheduling, conflict checks and bounded exit wait |
+| `kosync/auto.rs` | Per-book worker, periodic scheduling, timestamp last-writer-wins conflict checks and bounded exit wait |
 | `kosync.rs` | CWA progress exchange, KOReader partial MD5, cross-reader position mapping and conflict checks |
 | `network/credential.rs` | Windows-only generic credentials scoped to the OPDS endpoint and username |
 | `network_shelf.rs` | Network shelf UI, catalog search/paging, and background request handling |
@@ -107,7 +107,10 @@ send progress. Automatic sync runs serially outside the terminal and local
 writer threads. Only the reader loop can apply an opening resume. It starts
 a fresh session checkpoint at that anchor and refreshes the reading screen.
 KOSync reuses the HTTPS network login, with a separate sibling `/kosync`
-endpoint and no redirects. The sampled digest is a wire identifier. A full
+endpoint and no redirects. Conflicts resolve by write time when both the
+CWA record's `timestamp` and the local `progress_updated` are known; older
+records fall back to percentage order. The sampled digest is a wire
+identifier. A full
 SHA-256 check protects local book identity before exchange. A pull records a
 zero-duration checkpoint at the time of adoption, using the same journal,
 materialization and sidecar path as local reading. Passwords stay outside

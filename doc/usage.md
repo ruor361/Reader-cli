@@ -511,14 +511,20 @@ minutes (valid range 10 to 86400 seconds). The third disables automatic
 exchange. This setting is saved in `network_library.kosync_interval_seconds`.
 Apply it before opening the reader. The network shelf display toggle is separate.
 
-- Opening a book starts one background worker for that book. It compares the
-  two positions and favors the further one. A delayed response cannot jump
-  the reader after navigation. Local progress ahead of CWA can be uploaded
-  on open, including progress saved during an offline session.
+- Opening a book starts one background worker for that book. When both
+  sides report a write time, the more recently written position wins: a
+  newer remote position is resumed, a newer local position is uploaded even
+  if the remote percentage is further along. Without timestamps Reader
+  favors the further position. A delayed response cannot jump the reader
+  after navigation. Local progress ahead of CWA can be uploaded on open,
+  including progress saved during an offline session.
 - During reading the worker checks again after each interval. It uploads
-  changed progress without forcing rewinds. An unexpected change from
-  another device pauses conflicting updates for that session. Compare the
-  positions with `kosync status` before reopening if you want to keep a rewind.
+  changed progress without forcing rewinds. Write times decide conflicts:
+  the newer local or remote write wins, so a stale remote record cannot
+  pin the position forever. An unexpected change from another device
+  pauses conflicting updates for that session. Compare the positions with
+  `kosync status` before reopening if you want to keep a rewind. Write-time
+  comparisons assume reasonably synchronized device clocks.
 - Local saving runs separately. Network failures retry on the next interval.
   Check credentials after a login rejection. On normal exit Reader saves
   locally first and waits up to two seconds for the final sync. No service
